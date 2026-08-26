@@ -33,6 +33,7 @@
 #include <stanli/graph.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/walnuts.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -1801,7 +1802,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
-                 "[--sample W S] [--profile] [--inspect] [--skip-cache]\n");
+                 "[--sample W S] [--census W S] [--profile] [--inspect] "
+                 "[--skip-cache]\n");
     return 2;
   }
   const std::string input = argv[1];
@@ -1810,7 +1812,7 @@ int main(int argc, char** argv) {
   std::string name;
   bool do_bench = true, do_verify = true, inspect = false, profile = false,
        skip_cache = false, do_direct = true;
-  int sample_w = 0, sample_s = 0;
+  int sample_w = 0, sample_s = 0, census_w = 0, census_s = 0;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -1823,6 +1825,9 @@ int main(int argc, char** argv) {
     else if (a == "--sample" && i + 2 < argc) {
       sample_w = std::atoi(argv[++i]);
       sample_s = std::atoi(argv[++i]);
+    } else if (a == "--census" && i + 2 < argc) {
+      census_w = std::atoi(argv[++i]);
+      census_s = std::atoi(argv[++i]);
     } else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -2310,6 +2315,8 @@ int main(int argc, char** argv) {
   }
 
   // ---- gate (b): perf ----
+  // Medians captured for the census block (implied grad-share arithmetic).
+  double exec_unfused_ns = -1, exec_fused_ns = -1, direct_med_ns = -1;
   if (do_bench) {
     std::vector<double> theta(np);
     for (int64_t i = 0; i < np; ++i)
@@ -2356,6 +2363,8 @@ int main(int argc, char** argv) {
     }
     std::sort(a_ns.begin(), a_ns.end());
     std::sort(b_ns.begin(), b_ns.end());
+    exec_unfused_ns = a_ns[1];
+    exec_fused_ns = b_ns[1];
     std::printf("BENCH_EXEC iters=%lld unfused_ns=%.1f fused_ns=%.1f ratio=%.3f "
                 "unfused_reps=[%.1f,%.1f,%.1f] fused_reps=[%.1f,%.1f,%.1f] "
                 "sink=%.6g\n",
@@ -2452,6 +2461,7 @@ int main(int argc, char** argv) {
       }
       std::sort(d_ns.begin(), d_ns.end());
       std::sort(r_ns.begin(), r_ns.end());
+      direct_med_ns = d_ns[1];
       if (ref_fn)
         std::printf("BENCH_DIRECT iters=%lld direct_ns=%.1f "
                     "direct_reps=[%.1f,%.1f,%.1f] ref_ns=%.1f "
@@ -2559,6 +2569,167 @@ int main(int argc, char** argv) {
             "SAMPLE seed=%u draws=%zu/%zu max_mean_diff=%.3e "
             "worst_z=%.2f at coord=%lld\n",
             seed, a0.size(), a1.size(), dm, worst_z, (long long)worst_k);
+      }
+    }
+  }
+
+  // ---- F-4b (ii): sampler-overhead census (informational, no gate) ----
+  // {nuts, walnuts} x {unfused, fused executor}, fixed seed, W/S warmup and
+  // draws, 3 timed reps. Wall per run, draws/sec, EXACT grads/iteration
+  // (executor gradient counter delta), observed treedepth (NUTS rows), and
+  // the implied gradient share of wall from the in-process µs/call medians
+  // (exec-installed tier = what the fused sampler actually pays;
+  // direct = the F-4b single-call hypothetical floor).
+  if (census_w > 0 && census_s > 0) {
+    const uint32_t cseed = 20260826u;
+    std::vector<double> theta_probe(np);
+    for (int64_t i = 0; i < np; ++i)
+      theta_probe[i] = 0.1 + 0.05 * (i % 7) - 0.15 * (i % 3);
+    struct ArmResult {
+      double wall_ms = -1;
+      double draws_per_s = -1;
+      double grads_per_iter = -1;
+      double treedepth_med = -1;
+      std::string err;
+    };
+    auto run_arm = [&](const char* sampler, stanli::Executor& ex,
+                       ArmResult& out) -> void {
+      try {
+        // Probe: one run for scale + grad count; inner repeats so a timed
+        // rep covers >= ~120 ms without inflating tiny-model numbers.
+        const int64_t g0 = ex.n_grad_evals();
+        auto run_once = [&]() {
+          if (std::string(sampler) == "nuts") {
+            stanli::NutsConfig c;
+            c.seed = cseed;
+            c.chain_id = 1;
+            c.warmup = census_w;
+            c.samples = census_s;
+            c.max_depth = 10;
+            stanli::SamplerStats st;
+            auto d = stanli::run_nuts(ex, c, &st);
+            if (!st.rows.empty()) {
+              std::vector<double> td;
+              for (const auto& r : st.rows) td.push_back(r[3]);
+              std::sort(td.begin(), td.end());
+              out.treedepth_med = td[td.size() / 2];
+            }
+            return (int64_t)d.size();
+          }
+          stanli::WalnutsConfig c;
+          c.seed = cseed;
+          c.chain_id = 1;
+          c.warmup = census_w;
+          c.samples = census_s;
+          c.max_depth = 10;
+          auto d = stanli::run_walnuts(ex, c);
+          return (int64_t)d.size();
+        };
+        auto t1 = std::chrono::steady_clock::now();
+        const int64_t draws0 = run_once();
+        auto t2 = std::chrono::steady_clock::now();
+        const double probe_ms =
+            std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const int64_t g1 = ex.n_grad_evals();
+        const int64_t inner =
+            std::max<int64_t>(1, (int64_t)(120.0 / std::max(probe_ms, 1e-9)));
+        std::vector<double> ms(3);
+        int64_t gtot = 0;
+        for (int rep = 0; rep < 3; ++rep) {
+          const int64_t ga = ex.n_grad_evals();
+          t1 = std::chrono::steady_clock::now();
+          int64_t dk = 0;
+          for (int64_t i = 0; i < inner; ++i) dk = run_once();
+          t2 = std::chrono::steady_clock::now();
+          ms[rep] =
+              std::chrono::duration<double, std::milli>(t2 - t1).count() /
+              inner;
+          gtot += ex.n_grad_evals() - ga;
+          if (rep == 0 && dk != draws0)
+            out.err = "draw count varies across runs";
+        }
+        std::sort(ms.begin(), ms.end());
+        out.wall_ms = ms[1];
+        out.draws_per_s = 1000.0 * census_s / out.wall_ms;
+        out.grads_per_iter =
+            (double)gtot / (3.0 * inner * (double)(census_w + census_s));
+      } catch (const std::exception& e) {
+        out.err = e.what();
+      }
+    };
+    for (const char* sampler : {"nuts", "walnuts"}) {
+      for (int tier = 0; tier < 2; ++tier) {
+        ArmResult ar;
+        run_arm(sampler, tier == 0 ? ex0 : ex1, ar);
+        double per_call = tier == 0 ? exec_unfused_ns : exec_fused_ns;
+        double direct_call = direct_med_ns;
+        if (per_call < 0) {
+          // --no-bench: measure the tier's µs/call here so the implied
+          // shares still have an in-process basis.
+          stanli::Executor& ex = tier == 0 ? ex0 : ex1;
+          std::memcpy(ex.params_data(), theta_probe.data(),
+                      sizeof(double) * (size_t)np);
+          std::vector<double> gv(np);
+          std::vector<double> ns(3);
+          int64_t n = 0;
+          auto t1 = std::chrono::steady_clock::now();
+          while (std::chrono::steady_clock::now() - t1 <
+                 std::chrono::milliseconds(200)) {
+            for (int i = 0; i < 100; ++i) ex.gradient(gv.data());
+            n += 100;
+          }
+          for (int rep = 0; rep < 3; ++rep) {
+            t1 = std::chrono::steady_clock::now();
+            for (int64_t i = 0; i < n; ++i) ex.gradient(gv.data());
+            auto t2 = std::chrono::steady_clock::now();
+            ns[rep] =
+                std::chrono::duration<double, std::nano>(t2 - t1).count() / n;
+          }
+          std::sort(ns.begin(), ns.end());
+          per_call = ns[1];
+        }
+        if (direct_call < 0 && direct_fn) {
+          std::vector<double> gv(np);
+          double lp = 0, sk = 0;
+          int64_t n = 0;
+          auto t1 = std::chrono::steady_clock::now();
+          while (std::chrono::steady_clock::now() - t1 <
+                 std::chrono::milliseconds(200)) {
+            for (int i = 0; i < 100; ++i)
+              direct_fn(theta_probe.data(), (int)np, gv.data(), &lp);
+            n += 100;
+          }
+          std::vector<double> ns(3);
+          for (int rep = 0; rep < 3; ++rep) {
+            t1 = std::chrono::steady_clock::now();
+            for (int64_t i = 0; i < n; ++i)
+              direct_fn(theta_probe.data(), (int)np, gv.data(), &lp);
+            auto t2 = std::chrono::steady_clock::now();
+            ns[rep] =
+                std::chrono::duration<double, std::nano>(t2 - t1).count() / n;
+          }
+          std::sort(ns.begin(), ns.end());
+          direct_call = ns[1];
+          sk += gv[0];
+        }
+        if (!ar.err.empty()) {
+          std::printf("CENSUS sampler=%s tier=%s ERROR %s\n", sampler,
+                      tier == 0 ? "unfused" : "fused", ar.err.c_str());
+          continue;
+        }
+        // Per-RUN gradient count and implied time, from the exact counter.
+        const double grads_per_run = ar.grads_per_iter * (census_w + census_s);
+        const double grad_ms_exec = grads_per_run * per_call * 1e-6;
+        const double grad_ms_direct =
+            direct_call > 0 ? grads_per_run * direct_call * 1e-6 : -1;
+        std::printf(
+            "CENSUS sampler=%s tier=%s wall_ms=%.3f draws_per_s=%.1f "
+            "grads_per_iter=%.2f treedepth_med=%.1f "
+            "grad_share_exec=%.1f%% grad_share_direct=%.1f%%\n",
+            sampler, tier == 0 ? "unfused" : "fused", ar.wall_ms,
+            ar.draws_per_s, ar.grads_per_iter, ar.treedepth_med,
+            100.0 * grad_ms_exec / ar.wall_ms,
+            grad_ms_direct > 0 ? 100.0 * grad_ms_direct / ar.wall_ms : -1.0);
       }
     }
   }
