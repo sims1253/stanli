@@ -199,7 +199,38 @@ struct Layout {
 // ---------------------------------------------------------------------------
 // Opcode whitelist + per-op structural constraints.
 // ---------------------------------------------------------------------------
-bool op_supported(const stanli::Op& op) {
+int64_t slot_len(const stanli::Graph& g, int s) { return g.slots[s].len; }
+
+// Mirror of inplace.cpp valid_store_contract for the four stores the emitter
+// transcribes (F-7). The runtime rewrite pass only ever emits ops that pass
+// this; re-checking here keeps a hand-built graph from acquiring legitimacy.
+bool valid_store_contract(const stanli::Graph& g, const stanli::Op& op,
+                          bool inplace) {
+  if (op.n_in != 2 || op.out2 >= 0 || op.variant != 0) return false;
+  if (op.in[0] < 0 || op.in[1] < 0 || op.out < 0) return false;
+  if (inplace) {
+    if (op.out != op.in[0] || op.in[1] == op.in[0] ||
+        g.slots[op.out].is_param)
+      return false;
+  } else if (op.out == op.in[0] || op.out == op.in[1] ||
+             g.slots[op.out].is_param ||
+             g.slots[op.out].len != g.slots[op.in[0]].len) {
+    return false;
+  }
+  const int64_t base_len = g.slots[op.in[0]].len;
+  const int64_t rhs_len = g.slots[op.in[1]].len;
+  if (op.idata == nullptr) return false;
+  if (op.opcode == stanli::OP_SET_INDEX ||
+      op.opcode == stanli::OP_SET_INDEX_INPLACE)
+    return op.n_idata == 1 && rhs_len == 1 && op.idata[0] >= 0 &&
+           (int64_t)op.idata[0] < base_len;
+  // SET_SLICE(_INPLACE)
+  if (op.n_idata != 1 || op.idata[0] < 0) return false;
+  const int64_t start = op.idata[0];
+  return start <= base_len && rhs_len <= base_len - start;
+}
+
+bool op_supported(const stanli::Graph& g, const stanli::Op& op) {
   using namespace stanli;
   if (op.variant & 0x40u) return false;  // elementwise-lp variant: v1 scope
   switch (op.opcode) {
@@ -218,6 +249,22 @@ bool op_supported(const stanli::Op& op) {
     case OP_EXPONENTIAL_LPDF:
     case OP_NORMAL_ID_GLM_LPDF:
       return true;
+    case OP_SET_INDEX:
+      return valid_store_contract(g, op, false);
+    case OP_SET_INDEX_INPLACE:
+      return valid_store_contract(g, op, true);
+    case OP_SET_SLICE:
+      return valid_store_contract(g, op, false);
+    case OP_SET_SLICE_INPLACE:
+      return valid_store_contract(g, op, true);
+    case OP_CONSTRAIN_LU:
+      return op.n_in == 3 && op.out2 >= 0;  // jac lives in out2
+    case OP_BERNOULLI_LPMF:
+      return op.n_in == 1;  // theta; y rides in idata
+    case OP_BERNOULLI_LOGIT_GLM_LPMF:
+      // alpha scalar only (kernel contract), y + rows/cols in idata.
+      return op.n_in == 3 && op.n_idata >= 2 &&
+             g.slots[op.in[1]].len == 1;
     case OP_STUDENT_T_LPDF: {
       const unsigned mask =
           op.variant == 0 ? (1u << op.n_in) - 1u : (op.variant & 0x3fu);
@@ -234,6 +281,26 @@ bool op_supported(const stanli::Op& op) {
       return op.n_idata == 4 && op.idata[2] == 2 && op.idata[3] == 2;
     case OP_BERNOULLI_LOGIT_LPMF:
       return op.n_in == 1;
+    default:
+      return false;
+  }
+}
+
+bool is_inplace_store(uint16_t opcode) {
+  return opcode == stanli::OP_SET_INDEX_INPLACE ||
+         opcode == stanli::OP_SET_SLICE_INPLACE;
+}
+
+// Ops allowed to form a single-op region (F-7: wells' graph is ONE GLM op —
+// the >=2-op rule would reject the whole model). Restricted to transcendental
+// densities so isolated cheap ops never sprout their own clang invocation.
+bool dense_alone(uint16_t opcode) {
+  switch (opcode) {
+    case stanli::OP_BERNOULLI_LOGIT_GLM_LPMF:
+    case stanli::OP_BERNOULLI_LPMF:
+    case stanli::OP_BERNOULLI_LOGIT_LPMF:
+    case stanli::OP_NORMAL_ID_GLM_LPDF:
+      return true;
     default:
       return false;
   }
@@ -285,7 +352,17 @@ std::vector<RegionPlan> carve(const stanli::Graph& g,
     std::set<int> defs;
     for (int i = begin; i < end; ++i) {
       const auto& op = g.ops[i];
-      if (defs.count(op.out) || (op.out2 >= 0 && defs.count(op.out2)))
+      // A destructive store re-pokes a slot its own chain keeps defining
+      // (arma11: 1 copying SET_INDEX + 199 SET_INDEX_INPLACE on one vector).
+      // That is legal inside a region: the poke writes whatever storage the
+      // slot has (region-local array when defined inside, the arena buffer
+      // when it is a live_in) and the backward's aliased clear works on the
+      // same cell either way. Any OTHER double definition stays illegal
+      // (the value-local model is single-assignment).
+      const bool repoke =
+          is_inplace_store(op.opcode) && defs.count(op.out) != 0;
+      if ((defs.count(op.out) && !repoke) ||
+          (op.out2 >= 0 && defs.count(op.out2)))
         return false;  // redefinition inside the run
       defs.insert(op.out);
       if (op.out2 >= 0) defs.insert(op.out2);
@@ -300,6 +377,9 @@ std::vector<RegionPlan> carve(const stanli::Graph& g,
       }
       for (int s : {op.out, op.out2}) {
         if (s < 0) continue;
+        if (is_inplace_store(op.opcode)) continue;  // classified by its
+        // defining op (internal local) or stays live_in (arena-resident);
+        // never pushed to internal from the poke itself.
         const bool inside = std::all_of(
             consumers[s].begin(), consumers[s].end(),
             [&](int c) { return c >= begin && c < end; });
@@ -316,6 +396,14 @@ std::vector<RegionPlan> carve(const stanli::Graph& g,
           p.snap.push_back(s);
           break;
         }
+    // A destructive store must NOT target a snapshotted live_in: later
+    // region ops read the snapshot (the island overwrite doctrine), which
+    // would hide the poke's own mutation from them. Fail closed — the run
+    // shrinks until the poke is excluded.
+    for (int i = begin; i < end; ++i)
+      if (is_inplace_store(g.ops[i].opcode) &&
+          std::find(p.snap.begin(), p.snap.end(), g.ops[i].out) != p.snap.end())
+        return false;
     return true;
   };
 
@@ -326,12 +414,12 @@ std::vector<RegionPlan> carve(const stanli::Graph& g,
   std::vector<RegionPlan> out;
   int i = 0;
   while (i < n) {
-    if (!op_supported(g.ops[i])) {
+    if (!op_supported(g, g.ops[i])) {
       ++i;
       continue;
     }
     int j = i;
-    while (j < n && op_supported(g.ops[j]) && j - i < max_ops_env) ++j;
+    while (j < n && op_supported(g, g.ops[j]) && j - i < max_ops_env) ++j;
     // [i, j) is a maximal supported run; shrink from the end until legal.
     while (j - i >= 2) {
       RegionPlan p;
@@ -342,6 +430,16 @@ std::vector<RegionPlan> carve(const stanli::Graph& g,
         break;
       }
       --j;
+    }
+    // F-7: a length-1 run still forms a region when the op is a
+    // transcendental density on its own (wells: the entire graph is one
+    // BERNOULLI_LOGIT_GLM_LPMF). Cheap ops keep needing >= 2 so isolated
+    // arithmetic never sprouts its own clang invocation.
+    if (j - i == 1 && dense_alone(g.ops[i].opcode)) {
+      RegionPlan p;
+      p.op_begin = i;
+      p.op_end = j;
+      if (classify(i, j, p)) out.push_back(std::move(p));
     }
     i = j;
   }
@@ -375,6 +473,10 @@ struct Emitter {
   // scratch round-trip can be forwarded through registers (SROA), which the
   // two-call region ABI structurally forbids.
   bool direct = false;
+  // F-7 (T2): set by any emitter that emits calls into the vendored vecmath
+  // kernels; the file assembler then includes vecmath.h and the compile line
+  // gains the kernel TU. Baked into the region key's version/flags.
+  bool uses_vecmath = false;
 
   bool is_internal(int s) const { return p.val_off.count(s) != 0; }
   bool is_snap(int s) const {
@@ -438,6 +540,15 @@ struct Emitter {
     }
     return "arena + " + std::to_string(L.off[s]);
   }
+  // Forward-only pointer: internal slots live in the fn-scope local arrays
+  // v{off} during the forward (both region and direct modes), so their name
+  // decays to a pointer. Used by the vectorized kernels (vexp_arr etc.).
+  std::string vptr_fwd(int s) {
+    if (is_internal(s)) return "v" + std::to_string(p.val_off.at(s));
+    if (direct && !g.slots[s].is_param && s != g.result_slot)
+      return "fortk_D" + std::to_string(L.off[s]);
+    return vptr(s);
+  }
 
   // Adjoint element (accumulate with +=). Empty string: no cell.
   // Internal adjoints live in the bwd fn's local array la[].
@@ -497,7 +608,9 @@ struct Emitter {
 // Per-op emitters.
 // ---------------------------------------------------------------------------
 
-// OP_CONSTRAIN_LOWER (constrain.cpp clower_fwd/clower_bwd).
+// OP_CONSTRAIN_LOWER (constrain.cpp clower_fwd/clower_bwd). F-7: the exp
+// loop rides the vendored vexp kernel when the vector is wide enough for
+// vectorization to pay (n >= 16); small blocks stay on scalar libm.
 void emit_constrain_lower(Emitter& em, const stanli::Op& op, int oi) {
   const int x = op.in[0], lb = op.in[1];
   const int64_t n = em.len(x);
@@ -505,8 +618,17 @@ void emit_constrain_lower(Emitter& em, const stanli::Op& op, int oi) {
   const std::string en = "e" + std::to_string(oi);
   auto e = [&](const std::string& i) { return em.temp(en, i); };
   em.emit("{ /* op " + std::to_string(oi) + " CONSTRAIN_LOWER */");
+  if (n >= 16) {
+    em.uses_vecmath = true;
+    em.emit("  vexp_arr(" + em.vptr_fwd(x) + ", " +
+            ("t" + std::to_string(em.p.temp_off.at(en))) + ", " +
+            std::to_string(n) + ");");
+  } else {
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) {");
+    em.emit("    " + e("i") + " = exp(" + em.vref(x, "i") + ");");
+    em.emit("  }");
+  }
   em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) {");
-  em.emit("    " + e("i") + " = exp(" + em.vref(x, "i") + ");");
   em.emit("    " + em.vref(op.out, "i") + " = " + e("i") + " + " +
           em.vref(lb, lb_varies ? "i" : "0") + ";");
   em.emit("  }");
@@ -1375,16 +1497,116 @@ void emit_constrain_chol_corr_bwd(Emitter& em, const stanli::Op& op, int oi) {
 }
 
 // bernoulli_logit_lpmf, theta-vector path (densities_lpmf.cpp
-// bernoulli_logit_vector_fwd; prim source): ntheta = sign*theta, sign from
-// idata; cutoff 20; value select; per-element partials; 4-lane sum.
+// bernoulli_logit_vector_fwd; prim source). F-7 (T2): the transcendental
+// loop rides the vendored AVX2 kernels, block-of-4 with an aligned stack
+// buffer for the tail lanes (they go through the SAME vector code, so every
+// lane sees the kernel's exp/log1p — never scalar libm). Structure is
+// hier_2pl_vec.c (F-5 reference): pass A gathers nth/sign, pass B does
+// vexp/vlog1p + the cutoff-20 branch BLENDS, pass C accumulates lp and
+// stores partials. The blends replicate Stan's saturated-tail semantics
+// exactly, including the value/partial boundary asymmetry (value: mid on
+// -20 <= nt <= 20 via strict < -20; partial: mid on nt >= -20):
+//   nt >  20: lp += -emn, adj = -emn
+//   nt < -20: lp +=  nt, adj = sg
+//   else    : lp += -log1p(emn), adj = sg*emn/(emn+1)
+// 4-lane partial sums keep the Eigen reduction's reassociation shape.
 void emit_bernoulli_logit(Emitter& em, const stanli::Op& op, int oi,
                           const std::string& id) {
   const int64_t n = op.n_idata;
   const int th = op.in[0];
   const bool at = em.arg_needs_partial(op, 0);
   const std::string P = "b" + std::to_string(oi);
+  const bool vec = n >= 8;
   em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LOGIT_LPMF n=" +
-          std::to_string(n) + " */");
+          std::to_string(n) + (vec ? " VEC" : "") + " */");
+  if (vec) {
+    em.uses_vecmath = true;
+    em.emit("  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int i = 0;");
+    em.emit("  double nt4[4] __attribute__((aligned(32)));");
+    em.emit("  double sg4[4] __attribute__((aligned(32)));");
+    em.emit("  double lp4[4] __attribute__((aligned(32)));");
+    em.emit("  double ad4[4] __attribute__((aligned(32)));");
+    em.emit("  const __m256d vzero = _mm256_setzero_pd();");
+    em.emit("  const __m256d vone = _mm256_set1_pd(1.0);");
+    em.emit("  const __m256d vcut = _mm256_set1_pd(20.0);");
+    em.emit("  const __m256d mcut = _mm256_set1_pd(-20.0);");
+    em.emit("  for (; i + 3 < " + std::to_string(n) + "; i += 4) {");
+    for (int lane = 0; lane < 4; ++lane) {
+      const std::string li = "i+" + std::to_string(lane);
+      em.emit("    nt4[" + std::to_string(lane) + "] = (double)(" + id +
+              "[" + li + "] ? 1 : -1) * " + em.vref(th, li) + ";");
+      em.emit("    sg4[" + std::to_string(lane) + "] = (double)(" + id +
+              "[" + li + "] ? 1 : -1);");
+    }
+    em.emit("    {");
+    em.emit("      const __m256d nth = _mm256_load_pd(nt4);");
+    em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+    em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, nth));");
+    em.emit("      const __m256d hi = _mm256_cmp_pd(nth, vcut, _CMP_GT_OQ);");
+    em.emit("      const __m256d lo = _mm256_cmp_pd(nth, mcut, _CMP_LT_OQ);");
+    em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+    em.emit("      const __m256d adjm = _mm256_mul_pd(");
+    em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+    em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+    em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, nth, lo);");
+    em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+    em.emit("      __m256d adjv = _mm256_blendv_pd(adjm, sg, lo);");
+    em.emit("      adjv = _mm256_blendv_pd(adjv, negemn, hi);");
+    em.emit("      _mm256_store_pd(lp4, lpv);");
+    em.emit("      _mm256_store_pd(ad4, adjv);");
+    em.emit("    }");
+    em.emit("    s0 += lp4[0]; s1 += lp4[1]; s2 += lp4[2]; s3 += lp4[3];");
+    if (at) {
+      em.emit("    " + em.temp(P + "_p", "i+0") + " = ad4[0];");
+      em.emit("    " + em.temp(P + "_p", "i+1") + " = ad4[1];");
+      em.emit("    " + em.temp(P + "_p", "i+2") + " = ad4[2];");
+      em.emit("    " + em.temp(P + "_p", "i+3") + " = ad4[3];");
+    }
+    em.emit("  }");
+    // Tail (n % 4): same vector code through the aligned buffers, stores
+    // limited to the live lanes — every element sees the kernels, never
+    // scalar libm (lane-consistent with the full blocks).
+    em.emit("  if (i < " + std::to_string(n) + ") {");
+    em.emit("    const int rem = " + std::to_string(n) + " - i;");
+    for (int lane = 0; lane < 4; ++lane) {
+      const std::string li = "i+" + std::to_string(lane);
+      em.emit("    nt4[" + std::to_string(lane) + "] = (" +
+              std::to_string(lane) + " < rem) ? (double)(" + id + "[" + li +
+              "] ? 1 : -1) * " + em.vref(th, li) + " : 0.0;");
+      em.emit("    sg4[" + std::to_string(lane) + "] = (" +
+              std::to_string(lane) + " < rem) ? (double)(" + id + "[" + li +
+              "] ? 1 : -1) : 1.0;");
+    }
+    em.emit("    {");
+    em.emit("      const __m256d nth = _mm256_load_pd(nt4);");
+    em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+    em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, nth));");
+    em.emit("      const __m256d hi = _mm256_cmp_pd(nth, vcut, _CMP_GT_OQ);");
+    em.emit("      const __m256d lo = _mm256_cmp_pd(nth, mcut, _CMP_LT_OQ);");
+    em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+    em.emit("      const __m256d adjm = _mm256_mul_pd(");
+    em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+    em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+    em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, nth, lo);");
+    em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+    em.emit("      __m256d adjv = _mm256_blendv_pd(adjm, sg, lo);");
+    em.emit("      adjv = _mm256_blendv_pd(adjv, negemn, hi);");
+    em.emit("      _mm256_store_pd(lp4, lpv);");
+    em.emit("      _mm256_store_pd(ad4, adjv);");
+    em.emit("    }");
+    em.emit("    double s = 0.0;");
+    em.emit("    for (int k = 0; k < rem; k++) s += lp4[k];");
+    if (at)
+      em.emit("    for (int k = 0; k < rem; k++) " + em.temp(P + "_p", "i+k") +
+              " = ad4[k];");
+    em.emit("    " + em.vref(op.out, "0") + " = (((s0 + s1) + s2) + s3) + s;");
+    em.emit("  } else {");
+    em.emit("    " + em.vref(op.out, "0") + " = ((s0 + s1) + s2) + s3;");
+    em.emit("  }");
+    em.emit("}");
+    return;
+  }
+  // Scalar tail path (small n): the pre-F-7 transcription, unchanged.
   em.emit("  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int i = 0;");
   em.emit("  for (; i + 3 < " + std::to_string(n) + "; i += 4) {");
   for (int lane = 0; lane < 4; ++lane) {
@@ -1430,6 +1652,469 @@ void emit_bernoulli_logit_bwd(Emitter& em, const stanli::Op& op, int oi,
           em.aref_adj(op.in[0], "i") + " += d * " + em.temp(P + "_p", "i") +
           ";");
   em.emit("}");
+}
+
+// ------------------------- F-7 coverage opcodes ----------------------------
+
+// OP_SET_INDEX (elementwise.cpp set_index_fwd/bwd): out = copy(in[0]) with
+// out[idata[0]] = in[1] (scalar rhs). Backward routes the untouched cells to
+// the base and cell f to the rhs, exactly like the kernel.
+void emit_set_index(Emitter& em, const stanli::Op& op, int oi) {
+  const int64_t n = em.len(op.out);
+  const std::string f = std::to_string(op.idata[0]);
+  em.emit("{ /* op " + std::to_string(oi) + " SET_INDEX f=" + f + " */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.vref(op.out, "i") + " = " + em.vref(op.in[0], "i") + ";");
+  em.emit("  " + em.vref(op.out, f) + " = " + em.sv(op.in[1]) + ";");
+  em.emit("}");
+}
+void emit_set_index_bwd(Emitter& em, const stanli::Op& op) {
+  const int64_t n = em.len(op.out);
+  const std::string f = std::to_string(op.idata[0]);
+  const std::string a0 = em.aref_adj(op.in[0], "i");
+  const std::string a1 = em.aref_adj(op.in[1], "0");
+  if (a0.empty() && a1.empty()) return;
+  em.emit("{ /* SET_INDEX bwd */");
+  if (!a0.empty()) {
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+    em.emit("    if (i != " + f + ") " + a0 + " += " +
+            em.out_adj(op.out, "i") + ";");
+  }
+  if (!a1.empty())
+    em.emit("  " + a1 + " += " + em.out_adj(op.out, f) + ";");
+  em.emit("}");
+}
+
+// OP_SET_INDEX_INPLACE (elementwise.cpp set_index_inplace_fwd/bwd): out IS
+// in[0] — one slot, so one value buffer and one adjoint cell (the aliasing
+// that make_inplace_updates proved safe: this write is the base's last use,
+// and only value-free backwards precede it in the graph). Forward is the
+// single poke; backward hands cell f to the rhs and CLEARS it (the base's
+// own accumulation happens by aliasing). Within a region both accesses name
+// the same storage the slot already has (region-local array when defined
+// inside, the arena cell when live_in).
+void emit_set_index_inplace(Emitter& em, const stanli::Op& op, int oi) {
+  const std::string f = std::to_string(op.idata[0]);
+  em.emit("{ /* op " + std::to_string(oi) + " SET_INDEX_INPLACE f=" + f +
+          " */");
+  em.emit("  " + em.vref(op.out, f) + " = " + em.sv(op.in[1]) + ";");
+  em.emit("}");
+}
+void emit_set_index_inplace_bwd(Emitter& em, const stanli::Op& op) {
+  const std::string f = std::to_string(op.idata[0]);
+  const std::string cell = em.aref_adj(op.in[0], f);  // == aref_adj(out, f)
+  if (cell.empty()) reject("SET_INDEX_INPLACE bwd without aliased cell");
+  const std::string a1 = em.aref_adj(op.in[1], "0");
+  em.emit("{ /* SET_INDEX_INPLACE bwd */");
+  if (!a1.empty()) em.emit("  " + a1 + " += " + cell + ";");
+  em.emit("  " + cell + " = 0.0;");
+  em.emit("}");
+}
+
+// OP_SET_SLICE(_INPLACE): the range form of the above (start = idata[0],
+// rhs length = len(in[1])). Kernel semantics transcribed verbatim; the
+// strided variants are deliberately NOT in scope (kronecker-only).
+void emit_set_slice(Emitter& em, const stanli::Op& op, int oi, bool inplace) {
+  const int64_t n = em.len(op.out);
+  const int64_t rl = em.len(op.in[1]);
+  const std::string st = std::to_string(op.idata[0]);
+  const char* nm = inplace ? "SET_SLICE_INPLACE" : "SET_SLICE";
+  em.emit("{ /* op " + std::to_string(oi) + " " + nm + " start=" + st +
+          " len=" + std::to_string(rl) + " */");
+  if (!inplace) {
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+    em.emit("    " + em.vref(op.out, "i") + " = " + em.vref(op.in[0], "i") +
+            ";");
+  }
+  em.emit("  for (int i = 0; i < " + std::to_string(rl) + "; i++)");
+  em.emit("    " + em.vref(op.out, st + " + i") + " = " +
+          em.vref(op.in[1], "i") + ";");
+  em.emit("}");
+}
+void emit_set_slice_bwd(Emitter& em, const stanli::Op& op, bool inplace) {
+  const int64_t n = em.len(op.out);
+  const int64_t rl = em.len(op.in[1]);
+  const std::string st = std::to_string(op.idata[0]);
+  if (inplace) {
+    const std::string cell = em.aref_adj(op.in[0], st + " + i");
+    if (cell.empty()) reject("SET_SLICE_INPLACE bwd without aliased cell");
+    const std::string a1 = em.aref_adj(op.in[1], "i");
+    em.emit("{ /* SET_SLICE_INPLACE bwd */");
+    if (!a1.empty()) {
+      em.emit("  for (int i = 0; i < " + std::to_string(rl) + "; i++)");
+      em.emit("    " + a1 + " += " + cell + ";");
+    }
+    em.emit("  for (int i = 0; i < " + std::to_string(rl) + "; i++) " + cell +
+            " = 0.0;");
+    em.emit("}");
+    return;
+  }
+  const std::string a0 = em.aref_adj(op.in[0], "i");
+  const std::string a1 = em.aref_adj(op.in[1], "i");
+  if (a0.empty() && a1.empty()) return;
+  em.emit("{ /* SET_SLICE bwd */");
+  if (!a0.empty()) {
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+    em.emit("    if (i < " + st + " || i >= " + st + " + " +
+            std::to_string(rl) + ") " + a0 + " += " +
+            em.out_adj(op.out, "i") + ";");
+  }
+  if (!a1.empty()) {
+    em.emit("  for (int i = 0; i < " + std::to_string(rl) + "; i++)");
+    em.emit("    " + a1 + " += " + em.out_adj(op.out, st + " + i") + ";");
+  }
+  em.emit("}");
+}
+
+// OP_CONSTRAIN_LU (constrain.cpp clu_fwd/clu_bwd, raw transcription): the
+// scalar (n==1) overload takes sign-branching inv_logit while the vector
+// overload is e/(1+e) with an inf guard — both transcribed. jac = sum over
+// i of log(diff) + (-|x|) - 2*log1p_exp(-|x|) with log1p_exp's own branch
+// (a > 0 ? a + log1p(exp(-a)) : log1p(exp(a)); dead for nax = -|x| <= 0 but
+// kept verbatim). The bwd's bound routing differs shared/varies — mirroring
+// the kernel's two tails exactly.
+void emit_constrain_lu(Emitter& em, const stanli::Op& op, int oi) {
+  const int x = op.in[0], lb = op.in[1], ub = op.in[2];
+  const int64_t n = em.len(x);
+  const bool lbv = em.len(lb) > 1, ubv = em.len(ub) > 1, varies = lbv || ubv;
+  const std::string il = "c" + std::to_string(oi) + "_il";
+  auto IL = [&](const std::string& i) { return em.temp(il, i); };
+  const std::string ns = std::to_string(n);
+  em.emit("{ /* op " + std::to_string(oi) + " CONSTRAIN_LU n=" + ns + " */");
+  em.emit("  double jac = 0.0;");
+  if (!varies) {
+    em.emit("  const double diff0 = " + em.sv(ub) + " - " + em.sv(lb) + ";");
+    em.emit("  const double log_diff0 = log(diff0);");
+  }
+  em.emit("  for (int i = 0; i < " + ns + "; i++) {");
+  em.emit("    const double nax = -fabs(" + em.vref(x, "i") + ");");
+  if (varies)
+    em.emit("    const double log_diff = log(" + em.vref(ub, ubv ? "i" : "0") +
+            " - " + em.vref(lb, lbv ? "i" : "0") + ");");
+  else
+    em.emit("    const double log_diff = log_diff0;");
+  em.emit("    jac += log_diff + (nax - 2.0 * ((nax > 0.0) ? (nax + "
+          "log1p(exp(-nax))) : log1p(exp(nax))));");
+  em.emit("  }");
+  em.emit("  " + em.vref(op.out2, "0") + " = jac;");
+  if (n == 1) {
+    // scalar rev overload: sign-branching inv_logit (prim fun inv_logit).
+    em.emit("  { const double a = " + em.vref(x, "0") + ";");
+    em.emit("    " + IL("0") +
+            " = (a < 0.0) ? ((a < -36.043653389117153) ? exp(a) : (exp(a) / "
+            "(1.0 + exp(a)))) : (1.0 / (1.0 + exp(-a))); }");
+  } else {
+    em.emit("  for (int i = 0; i < " + ns + "; i++) {");
+    em.emit("    const double ee = exp(" + em.vref(x, "i") + ");");
+    em.emit("    " + IL("i") + " = isinf(ee) ? 1.0 : ee / (1.0 + ee);");
+    em.emit("  }");
+  }
+  em.emit("  for (int i = 0; i < " + ns + "; i++)");
+  if (varies)
+    em.emit("    " + em.vref(op.out, "i") + " = (" + em.vref(ub, ubv ? "i" : "0") +
+            " - " + em.vref(lb, lbv ? "i" : "0") + ") * " + IL("i") + " + " +
+            em.vref(lb, lbv ? "i" : "0") + ";");
+  else
+    em.emit("    " + em.vref(op.out, "i") + " = diff0 * " + IL("i") + " + " +
+            em.vref(lb, "0") + ";");
+  em.emit("}");
+}
+void emit_constrain_lu_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  const int x = op.in[0], lb = op.in[1], ub = op.in[2];
+  const int64_t n = em.len(x);
+  const bool lbv = em.len(lb) > 1, ubv = em.len(ub) > 1, varies = lbv || ubv;
+  const std::string il = "c" + std::to_string(oi) + "_il";
+  auto IL = [&](const std::string& i) { return em.temp(il, i); };
+  const bool ax = em.arg_needs_partial(op, 0), alb = em.arg_needs_partial(op, 1),
+             aub = em.arg_needs_partial(op, 2);
+  if (!ax && !alb && !aub) return;
+  const std::string dout = em.out_adj(op.out, "i");
+  const std::string j2s = em.aref_adj(op.out2, "0");
+  // Parenthesized by construction: this expression multiplies other terms,
+  // and a bare "cell + 0.0" would re-bind the product to the addition.
+  const std::string j2 = j2s.empty() ? "0.0" : ("(" + j2s + " + 0.0)");
+  const std::string ns = std::to_string(n);
+  em.emit("{ /* CONSTRAIN_LU bwd */");
+  if (ax) {
+    const std::string dd = dout.empty() ? "0.0" : dout;
+    if (varies) {
+      em.emit("  for (int i = 0; i < " + ns + "; i++)");
+      em.emit("    " + em.aref_adj(x, "i") + " += " + dd + " * (" +
+              em.vref(ub, ubv ? "i" : "0") + " - " +
+              em.vref(lb, lbv ? "i" : "0") + ") * " + IL("i") + " * (1.0 - " +
+              IL("i") + ") + " + j2 + " * (1.0 - 2.0 * " + IL("i") + ");");
+    } else {
+      em.emit("  { const double diff0 = " + em.sv(ub) + " - " + em.sv(lb) +
+              ";");
+      em.emit("    for (int i = 0; i < " + ns + "; i++)");
+      em.emit("      " + em.aref_adj(x, "i") + " += " + dd +
+              " * diff0 * " + IL("i") + " * (1.0 - " + IL("i") + ") + " + j2 +
+              " * (1.0 - 2.0 * " + IL("i") + "); }");
+    }
+  }
+  if (!varies) {
+    em.emit("  { const double diff0 = " + em.sv(ub) + " - " + em.sv(lb) + ";");
+    em.emit("    const double od = 1.0 / diff0;");
+    if (alb) {
+      em.emit("    { double s = 0.0;");
+      if (!dout.empty()) {
+        em.emit("      for (int i = 0; i < " + ns + "; i++) s += " + dout +
+                " * (1.0 - " + IL("i") + ");");
+      }
+      em.emit("      " + em.aref_adj(lb, "0") + " += s + (-od) * " + j2 +
+              " * (double)" + ns + "; }");
+    }
+    if (aub) {
+      em.emit("    { double s = 0.0;");
+      if (!dout.empty()) {
+        em.emit("      for (int i = 0; i < " + ns + "; i++) s += " + dout +
+                " * " + IL("i") + ";");
+      }
+      em.emit("      " + em.aref_adj(ub, "0") + " += s + od * " + j2 +
+              " * (double)" + ns + "; }");
+    }
+    em.emit("  }");
+    em.emit("}");
+    return;
+  }
+  // varies: per-element terms; a shared bound reduces its N terms with a
+  // lane accumulator (the kernel's .sum()).
+  for (int k = 1; k <= 2; ++k) {
+    const bool act = k == 1 ? alb : aub;
+    if (!act) continue;
+    const bool bv = k == 1 ? lbv : ubv;
+    const int bslot = k == 1 ? lb : ub;
+    const int oslot = k == 1 ? ub : lb;
+    const bool ov = k == 1 ? ubv : lbv;
+    const char* sel = k == 1 ? "(1.0 - " : "";
+    // term = dout[i] * (is_lb ? 1-il : il) + (is_lb ? -half : half)
+    em.emit("  { double lane = 0.0;");
+    em.emit("    for (int i = 0; i < " + ns + "; i++) {");
+    em.emit("      const double half = (1.0 / (" + em.vref(ub, ubv ? "i" : "0") +
+            " - " + em.vref(lb, lbv ? "i" : "0") + ")) * " + j2 + ";");
+    std::string t;
+    if (dout.empty())
+      t = k == 1 ? "-half" : "half";
+    else
+      t = dout + " * " + (k == 1 ? ("(1.0 - " + IL("i") + ")") : IL("i")) +
+          " + " + (k == 1 ? "-half" : "half");
+    (void)sel;
+    (void)oslot;
+    (void)ov;
+    if (bv)
+      em.emit("      " + em.aref_adj(bslot, "i") + " += " + t + ";");
+    else
+      em.emit("      lane += " + t + ";");
+    em.emit("    }");
+    if (!bv) em.emit("    " + em.aref_adj(bslot, "0") + " += lane;");
+    em.emit("  }");
+  }
+  em.emit("}");
+}
+
+// OP_BERNOULLI_LPMF (densities_lpmf.cpp bernoulli_native_fwd<false> over the
+// raw prim source): value = per-lane y ? log(theta) : log1m(theta)
+// (log1m = log1p(-x)); partial y ? 1/theta : 1/(theta-1). The scalar-theta
+// shapes use the kernel's own contraction (per-lane partial sum; value from
+// the sum==N / sum==0 / mixed closed forms). Propto drops only when theta
+// is INACTIVE (bernoulli has no constant term of its own).
+void emit_bernoulli_lpmf(Emitter& em, const stanli::Op& op, int oi,
+                         const std::string& id) {
+  const int th = op.in[0];
+  const int64_t nl = em.len(th);
+  const int64_t n = op.n_idata;
+  const bool active = em.arg_active(op, 0);
+  const bool propto = (op.variant & 0x80u) != 0;
+  const bool drop = propto && !active;
+  const std::string P = "p" + std::to_string(oi) + "_0";
+  em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LPMF n=" +
+          std::to_string(n) + " */");
+  if (active && nl == 1) em.emit("  " + em.temp(P) + " = 0.0;");
+  if (drop) {
+    em.emit("  " + em.vref(op.out, "0") + " = 0.0;");
+    em.emit("}");
+    return;
+  }
+  if (nl == 1) {
+    em.emit("  { int sum = 0;");
+    em.emit("    for (int k = 0; k < " + std::to_string(n) +
+            "; k++) sum += " + id + "[k];");
+    em.emit("    const double t = " + em.sv(th) + ";");
+    em.emit("    double lp = 0.0;");
+    em.emit("    if (sum == " + std::to_string(n) + ") {");
+    em.emit("      lp = (double)" + std::to_string(n) + " * log(t);");
+    if (active)
+      em.emit("      " + em.temp(P) + " = (double)" + std::to_string(n) +
+              " / t;");
+    em.emit("    } else if (sum == 0) {");
+    em.emit("      lp = (double)" + std::to_string(n) + " * log1p(-t);");
+    if (active)
+      em.emit("      " + em.temp(P) + " = (double)" + std::to_string(n) +
+              " / (t - 1.0);");
+    em.emit("    } else {");
+    em.emit("      lp = (double)sum * log(t) + (double)(" +
+            std::to_string(n) + " - sum) * log1p(-t);");
+    if (active)
+      em.emit("      " + em.temp(P) + " = (double)sum / t + (double)(" +
+              std::to_string(n) + " - sum) / (t - 1.0);");
+    em.emit("    }");
+    em.emit("    " + em.vref(op.out, "0") + " = lp; }");
+    em.emit("}");
+    return;
+  }
+  em.emit("  double s = 0.0;");
+  em.emit("  for (int k = 0; k < " + std::to_string(n) + "; k++) {");
+  em.emit("    const double t = " + em.vref(th, em.len(th) == 1 ? "0" : "k") +
+          ";");
+  em.emit("    if (" + id + "[k] == 1) { s += log(t);");
+  if (active) em.emit("      " + em.temp(P, "k") + " = 1.0 / t;");
+  em.emit("    } else { s += log1p(-t);");
+  if (active) em.emit("      " + em.temp(P, "k") + " = 1.0 / (t - 1.0);");
+  em.emit("    }");
+  em.emit("  }");
+  em.emit("  " + em.vref(op.out, "0") + " = s;");
+  em.emit("}");
+}
+
+// OP_BERNOULLI_LOGIT_GLM_LPMF (raw prim bernoulli_logit_glm_lpmf.hpp; the
+// runtime kernel records through stan-math). Edge order (X data, alpha
+// scalar, beta vector); idata = y[rows] + {rows, cols}. ytheta = signs * (X
+// * beta + alpha); then the SAME cutoff-20 saturated-tail select family as
+// bernoulli_logit (strict boundaries: value mid on -20 <= z, derivative mid
+// on z >= -20). F-7: the transcendental pass rides the vendored kernels
+// (block-of-4 + aligned-buffer tail); the GEMV and the X^T*td beta partial
+// walk X column-major, mirroring the Eigen maps.
+void emit_bernoulli_logit_glm(Emitter& em, const stanli::Op& op, int oi,
+                              const std::string& id) {
+  if (em.is_internal(op.in[0]))
+    reject("bernoulli_logit_glm with region-internal X (v1 scope)");
+  const int64_t rows = op.idata[op.n_idata - 2];
+  const int64_t cols = op.idata[op.n_idata - 1];
+  const int al = op.in[1], be = op.in[2];
+  const bool aa = em.arg_needs_partial(op, 1), ab = em.arg_needs_partial(op, 2);
+  const std::string ns = std::to_string(rows), cs = std::to_string(cols);
+  const std::string pa = "p" + std::to_string(oi) + "_1";
+  const std::string pb = "p" + std::to_string(oi) + "_2";
+  // Parenthesized X base: vptr is "arena + N" — bare, a subscript on it
+  // would re-bind to "arena + (N[...])".
+  const std::string xp = "(" + em.vptr(op.in[0]) + ")";
+  em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LOGIT_GLM_LPMF N=" +
+          ns + " D=" + cs + " VEC */");
+  em.uses_vecmath = true;
+  em.emit("  double yt4[4] __attribute__((aligned(32)));");
+  em.emit("  double sg4[4] __attribute__((aligned(32)));");
+  em.emit("  double lp4[4] __attribute__((aligned(32)));");
+  em.emit("  double td4[4] __attribute__((aligned(32)));");
+  em.emit("  const __m256d vzero = _mm256_setzero_pd();");
+  em.emit("  const __m256d vone = _mm256_set1_pd(1.0);");
+  em.emit("  const __m256d vcut = _mm256_set1_pd(20.0);");
+  em.emit("  const __m256d mcut = _mm256_set1_pd(-20.0);");
+  em.emit("  double s = 0.0;");
+  if (aa) em.emit("  " + em.temp(pa) + " = 0.0;");
+  if (ab)
+    for (int c = 0; c < cols; ++c)
+      em.emit("  " + em.temp(pb, std::to_string(c)) + " = 0.0;");
+  em.emit("  int i = 0;");
+  em.emit("  for (; i + 3 < " + ns + "; i += 4) {");
+  em.emit("    { // GEMV block: ytheta = X * beta + alpha, then signs");
+  em.emit("      double ytb[4] = {" + em.sv(al) + ", " + em.sv(al) + ", " +
+          em.sv(al) + ", " + em.sv(al) + "};");
+  for (int c = 0; c < cols; ++c) {
+    em.emit("      { const double* xc = " + em.vptr(op.in[0]) + " + ((size_t)" +
+            std::to_string(c) + " * " + ns + ");");
+    em.emit("        const double b = " + em.vref(be, std::to_string(c)) + ";");
+    em.emit("        ytb[0] += xc[i] * b; ytb[1] += xc[i+1] * b;");
+    em.emit("        ytb[2] += xc[i+2] * b; ytb[3] += xc[i+3] * b; }");
+  }
+  for (int lane = 0; lane < 4; ++lane) {
+    em.emit("      sg4[" + std::to_string(lane) + "] = 2.0 * (double)" + id +
+            "[i+" + std::to_string(lane) + "] - 1.0;");
+    em.emit("      yt4[" + std::to_string(lane) + "] = sg4[" +
+            std::to_string(lane) + "] * ytb[" + std::to_string(lane) + "];");
+  }
+  em.emit("    }");
+  em.emit("    { const __m256d yt = _mm256_load_pd(yt4);");
+  em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+  em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, yt));");
+  em.emit("      const __m256d hi = _mm256_cmp_pd(yt, vcut, _CMP_GT_OQ);");
+  em.emit("      const __m256d lo = _mm256_cmp_pd(yt, mcut, _CMP_LT_OQ);");
+  em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+  em.emit("      const __m256d tdm = _mm256_mul_pd(");
+  em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+  em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+  em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, yt, lo);");
+  em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+  em.emit("      __m256d tdv = _mm256_blendv_pd(tdm, sg, lo);");
+  em.emit("      tdv = _mm256_blendv_pd(tdv, negemn, hi);");
+  em.emit("      _mm256_store_pd(lp4, lpv);");
+  em.emit("      _mm256_store_pd(td4, tdv);");
+  em.emit("    }");
+  em.emit("    s += lp4[0]; s += lp4[1]; s += lp4[2]; s += lp4[3];");
+  if (aa)
+    em.emit("    " + em.temp(pa) + " += td4[0] + td4[1] + td4[2] + td4[3];");
+  if (ab)
+    for (int c = 0; c < cols; ++c) {
+      em.emit("    " + em.temp(pb, std::to_string(c)) + " += td4[0] * " + xp +
+              "[((size_t)" + std::to_string(c) + " * " + ns + ") + i]");
+      em.emit("        + td4[1] * " + xp + "[((size_t)" +
+              std::to_string(c) + " * " + ns + ") + i + 1]");
+      em.emit("        + td4[2] * " + xp + "[((size_t)" +
+              std::to_string(c) + " * " + ns + ") + i + 2]");
+      em.emit("        + td4[3] * " + xp + "[((size_t)" +
+              std::to_string(c) + " * " + ns + ") + i + 3];");
+    }
+  em.emit("  }");
+  // tail: same vector code through the aligned buffers, live lanes only.
+  em.emit("  if (i < " + ns + ") {");
+  em.emit("    const int rem = " + ns + " - i;");
+  em.emit("    { double ytb[4] = {0.0, 0.0, 0.0, 0.0};");
+  em.emit("      for (int c = 0; c < " + cs + "; c++) {");
+  em.emit("        const double* xc = " + em.vptr(op.in[0]) + " + ((size_t)c * " +
+          ns + ");");
+  em.emit("        const double b = " + em.vref(be, "c") + ";");
+  em.emit("        for (int k = 0; k < rem; k++) ytb[k] += xc[i + k] * b;");
+  em.emit("      }");
+  em.emit("      for (int k = 0; k < 4; k++) {");
+  em.emit("        sg4[k] = (k < rem) ? 2.0 * (double)" + id +
+          "[i + k] - 1.0 : 1.0;");
+  em.emit("        yt4[k] = (k < rem) ? sg4[k] * (ytb[k] + " + em.sv(al) +
+          ") : 0.0;");
+  em.emit("      }");
+  em.emit("    }");
+  em.emit("    { const __m256d yt = _mm256_load_pd(yt4);");
+  em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+  em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, yt));");
+  em.emit("      const __m256d hi = _mm256_cmp_pd(yt, vcut, _CMP_GT_OQ);");
+  em.emit("      const __m256d lo = _mm256_cmp_pd(yt, mcut, _CMP_LT_OQ);");
+  em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+  em.emit("      const __m256d tdm = _mm256_mul_pd(");
+  em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+  em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+  em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, yt, lo);");
+  em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+  em.emit("      __m256d tdv = _mm256_blendv_pd(tdm, sg, lo);");
+  em.emit("      tdv = _mm256_blendv_pd(tdv, negemn, hi);");
+  em.emit("      _mm256_store_pd(lp4, lpv);");
+  em.emit("      _mm256_store_pd(td4, tdv);");
+  em.emit("    }");
+  em.emit("    for (int k = 0; k < rem; k++) {");
+  em.emit("      s += lp4[k];");
+  if (aa) em.emit("      " + em.temp(pa) + " += td4[k];");
+  if (ab) {
+    em.emit("      for (int c = 0; c < " + cs + "; c++) " +
+            em.temp(pb, "c") + " += td4[k] * " + xp +
+            "[((size_t)c * " + ns + ") + i + k];");
+  }
+  em.emit("    }");
+  em.emit("  }");
+  em.emit("  " + em.vref(op.out, "0") + " = s;");
+  em.emit("}");
+}
+void emit_bernoulli_logit_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  (void)oi;
+  // X is data (no cell); alpha/beta partials ride the generic density
+  // contraction over the stashed partial temps.
+  emit_density_bwd(em, op, oi, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +2177,20 @@ void register_temps(const stanli::Graph& g, const stanli::Op& op, int oi,
       if (em.arg_needs_partial(op, 0))
         add("b" + std::to_string(oi) + "_p", op.n_idata);
       break;
+    case OP_CONSTRAIN_LU:
+      add("c" + std::to_string(oi) + "_il", g.slots[op.in[0]].len);
+      break;
+    case OP_BERNOULLI_LPMF:
+      if (em.arg_needs_partial(op, 0))
+        add("p" + std::to_string(oi) + "_0", g.slots[op.in[0]].len);
+      break;
+    case OP_BERNOULLI_LOGIT_GLM_LPMF: {
+      const int64_t cols = op.idata[op.n_idata - 1];
+      if (em.arg_needs_partial(op, 1)) add("p" + std::to_string(oi) + "_1", 1);
+      if (em.arg_needs_partial(op, 2))
+        add("p" + std::to_string(oi) + "_2", cols);
+      break;
+    }
     default:
       break;
   }
@@ -1504,7 +2203,7 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
                           RegionPlan& p, const std::set<int>& fill_slots,
                           const std::vector<std::string>& idata_names,
                           const std::map<std::string, std::vector<int>>& idatas,
-                          bool direct = false) {
+                          bool direct = false, bool* used_vecmath = nullptr) {
   Emitter em{g, L, p, fill_slots, ""};
   em.direct = direct;
   const std::string fname = "fortk_r_" + p.key;
@@ -1512,18 +2211,19 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
   out += "/* fortk T1-region emitted — ops [" + std::to_string(p.op_begin) +
          "," + std::to_string(p.op_end) + ") key=" + p.key +
          (direct ? " DIRECT" : "") + " */\n";
-  out += "#include <math.h>\n#include <string.h>\n\n";
-  out += "static const double NEG_LOG_SQRT_TWO_PI = -0.918938533204672741780329736406;\n";
-  out += "static const double LOG_PI = 1.14472988584940017414342735135;\n";
-  out += "static const double LOG_SQRT_PI = 0.572364942924700087071713675675;\n";
-  out += "static const double LOG_TWO = 0.693147180559945309417232121458;\n\n";
+  std::string prelude = "#include <math.h>\n#include <string.h>\n\n";
+  prelude += "static const double NEG_LOG_SQRT_TWO_PI = -0.918938533204672741780329736406;\n";
+  prelude += "static const double LOG_PI = 1.14472988584940017414342735135;\n";
+  prelude += "static const double LOG_SQRT_PI = 0.572364942924700087071713675675;\n";
+  prelude += "static const double LOG_TWO = 0.693147180559945309417232121458;\n\n";
+  std::string mid;
   for (const auto& [nm, arr] : idatas) {
-    out += "static const int " + nm + "[" + std::to_string(arr.size()) + "] = {";
+    mid += "static const int " + nm + "[" + std::to_string(arr.size()) + "] = {";
     for (size_t i = 0; i < arr.size(); ++i) {
-      if (i % 24 == 0) out += "\n ";
-      out += std::to_string(arr[i]) + ",";
+      if (i % 24 == 0) mid += "\n ";
+      mid += std::to_string(arr[i]) + ",";
     }
-    out += "\n};\n";
+    mid += "\n};\n";
   }
   if (direct) {
     // Per-fill data arrays (named by value-arena offset; global so the tool
@@ -1533,11 +2233,11 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
     // columns) survive because they are externally visible.
     for (int s : fill_slots) {
       const int64_t l = g.slots[s].len;
-      out += "double fortk_D" + std::to_string(L.off[s]) + "[" +
+      mid += "double fortk_D" + std::to_string(L.off[s]) + "[" +
              std::to_string(l < 1 ? 1 : l) + "];\n";
     }
   }
-  out += "\n";
+  mid += "\n";
 
   // ---- forward ----
   em.fwd_mode = true;
@@ -1570,6 +2270,17 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       case OP_LKJ_CORR_CHOL_LPDF: emit_lkj_chol(em, op, oi); break;
       case OP_BERNOULLI_LOGIT_LPMF:
         emit_bernoulli_logit(em, op, oi, idata_names[oi]);
+        break;
+      case OP_SET_INDEX: emit_set_index(em, op, oi); break;
+      case OP_SET_INDEX_INPLACE: emit_set_index_inplace(em, op, oi); break;
+      case OP_SET_SLICE: emit_set_slice(em, op, oi, false); break;
+      case OP_SET_SLICE_INPLACE: emit_set_slice(em, op, oi, true); break;
+      case OP_CONSTRAIN_LU: emit_constrain_lu(em, op, oi); break;
+      case OP_BERNOULLI_LPMF:
+        emit_bernoulli_lpmf(em, op, oi, idata_names[oi]);
+        break;
+      case OP_BERNOULLI_LOGIT_GLM_LPMF:
+        emit_bernoulli_logit_glm(em, op, oi, idata_names[oi]);
         break;
       default: reject("emit fwd unreachable");
     }
@@ -1663,10 +2374,26 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       case OP_BERNOULLI_LOGIT_LPMF:
         emit_bernoulli_logit_bwd(em, op, oi, idata_names[oi]);
         break;
+      case OP_SET_INDEX: emit_set_index_bwd(em, op); break;
+      case OP_SET_INDEX_INPLACE: emit_set_index_inplace_bwd(em, op); break;
+      case OP_SET_SLICE: emit_set_slice_bwd(em, op, false); break;
+      case OP_SET_SLICE_INPLACE: emit_set_slice_bwd(em, op, true); break;
+      case OP_CONSTRAIN_LU: emit_constrain_lu_bwd(em, op, oi); break;
+      case OP_BERNOULLI_LPMF: emit_density_bwd(em, op, oi, 1); break;
+      case OP_BERNOULLI_LOGIT_GLM_LPMF:
+        emit_bernoulli_logit_glm_bwd(em, op, oi);
+        break;
       default: reject("emit bwd unreachable");
     }
   }
   const std::string bwd_body = em.body;
+
+  // Assemble: prelude first, and only now that every emitter has run is
+  // em.uses_vecmath final — the vendored-kernel include rides along exactly
+  // when the body calls into it.
+  if (em.uses_vecmath) prelude = "#include \"vecmath.h\"\n" + prelude;
+  if (used_vecmath) *used_vecmath = em.uses_vecmath;
+  out = out + prelude + mid;
 
   if (!direct) {
     out += "void " + fname + "_fwd(double* restrict arena, double* restrict S) {\n";
@@ -1758,24 +2485,80 @@ std::string region_key(const stanli::Graph& g, const RegionPlan& p,
   return buf;
 }
 
-double compile_so(const std::string& cc, const std::string& cfile,
-                  const std::string& so) {
+// F-7 (T2): where the vendored vecmath.{h,c} kernels live. Build-time
+// definition (CMake bakes the absolute source path); env override first.
+std::string vecmath_dir() {
+  if (const char* e = std::getenv("FORTK_VECMATH_DIR")) return e;
+#ifdef FORTK_VECMATH_DIR
+  return FORTK_VECMATH_DIR;
+#else
+  return ".";
+#endif
+}
+
+// One clang invocation, possibly including the vecmath TU. popen returns
+// after fork, so up to four of these run concurrently without threads
+// (compile_pool below); reading to EOF + pclose reaps the child.
+struct CompileJob {
+  std::string cfile, so, display_out;
+  FILE* fp = nullptr;
+  double t0 = 0;
+};
+
+CompileJob launch_compile(const std::string& cc, const std::string& cfile,
+                          const std::string& so, bool with_vecmath) {
+  CompileJob j;
+  j.cfile = cfile;
+  j.so = so;
   std::string cmd = cc + " -std=c99 -O2 -march=native -ffp-contract=off " +
-                    "-fPIC -shared '" + cfile + "' -lm -o '" + so + "' 2>&1";
-  const double t0 = now_s();
-  FILE* fp = ::popen(cmd.c_str(), "r");
-  if (!fp) reject("popen(clang)");
-  std::string outp;
-  char buf[4096];
-  size_t n;
-  while ((n = ::fread(buf, 1, sizeof buf, fp)) > 0) outp.append(buf, n);
-  const int rc = ::pclose(fp);
-  const double dt = now_s() - t0;
-  if (rc != 0) {
-    std::fprintf(stderr, "%s", outp.c_str());
-    reject("clang failed rc=" + std::to_string(rc));
+                    "-fPIC -shared ";
+  if (with_vecmath) cmd += "-I'" + vecmath_dir() + "' ";
+  cmd += "'" + cfile + "' ";
+  if (with_vecmath) cmd += "'" + vecmath_dir() + "/vecmath.c' ";
+  cmd += "-lm -o '" + so + "' 2>&1";
+  j.t0 = now_s();
+  j.fp = ::popen(cmd.c_str(), "r");
+  return j;
+}
+
+// Rolling window of concurrent clangs, <= 4 jobs (F-7 cold-compile gate:
+// per-region files were already separate; parallelism is the missing lever).
+struct CompilePool {
+  std::vector<CompileJob> running;
+  double total = 0;
+  int max_jobs = 4;
+
+  void submit(const std::string& cc, const std::string& cfile,
+              const std::string& so, bool vm) {
+    if ((int)running.size() >= max_jobs) finish_one();
+    running.push_back(launch_compile(cc, cfile, so, vm));
   }
-  return dt;
+  void finish_one() {
+    CompileJob j = running.front();
+    running.erase(running.begin());
+    if (!j.fp) reject("popen(clang)");
+    char buf[4096];
+    size_t n;
+    while ((n = ::fread(buf, 1, sizeof buf, j.fp)) > 0) j.display_out.append(buf, n);
+    const int rc = ::pclose(j.fp);
+    const double dt = now_s() - j.t0;
+    total += dt;
+    if (rc != 0) {
+      std::fprintf(stderr, "%s", j.display_out.c_str());
+      reject("clang failed rc=" + std::to_string(rc) + " on " + j.cfile);
+    }
+  }
+  void drain() {
+    while (!running.empty()) finish_one();
+  }
+};
+
+double compile_so(const std::string& cc, const std::string& cfile,
+                  const std::string& so, bool with_vecmath = false) {
+  CompilePool pool;
+  pool.submit(cc, cfile, so, with_vecmath);
+  pool.drain();
+  return pool.total;
 }
 
 std::string run_stanc(const std::string& stan) {
@@ -1838,7 +2621,7 @@ int main(int argc, char** argv) {
   }
   stanli::register_fortk_region_kernel();
 
-  const std::string emitter_version = "fortk-t1r-v1";
+  const std::string emitter_version = "fortk-t2r-v3";
 
   double t0 = now_s();
   std::string tmir;
@@ -1928,11 +2711,12 @@ int main(int argc, char** argv) {
   int misses = 0, hits = 0;
   std::vector<std::shared_ptr<RegionArtifact>> artifacts;
   const double t_regions_start = now_s();
+  CompilePool pool;  // F-7: <= 4 concurrent clangs over per-region .c files
 
   for (size_t r = 0; r < plans.size(); ++r) {
     RegionPlan& p = plans[r];
     p.key = region_key(g, p, L, emitter_version,
-                       cc + "|O2|march=native|ffp-contract=off");
+                       cc + "|O2|march=native|ffp-contract=off|vm1");
     // Internal slot locals are named by their (unique) arena offset; the
     // scratch window holds [boundary-input snapshots][bwd value spills]
     // [per-op temps]. Internal adjoints are a bwd-local array, indexed
@@ -1944,7 +2728,8 @@ int main(int argc, char** argv) {
       off += g.slots[s].len;
     }
     // Slots whose VALUES the backward references (per bwd rule): MUL/FMA
-    // other-operand, GEMM A/B, nid_glm sigma, CHOL_CORR raw input.
+    // other-operand, GEMM A/B, nid_glm sigma, CHOL_CORR raw input, and
+    // CONSTRAIN_LU's two bounds (clu_bwd rereads them elementwise).
     for (int oi = p.op_begin; oi < p.op_end; ++oi) {
       const stanli::Op& op = g.ops[oi];
       int k0 = 0, k1 = -1;  // inclusive arg range to snapshot
@@ -1958,6 +2743,9 @@ int main(int argc, char** argv) {
       } else if (op.opcode == stanli::OP_CONSTRAIN_CHOL_CORR) {
         k0 = 0;
         k1 = 0;
+      } else if (op.opcode == stanli::OP_CONSTRAIN_LU) {
+        k0 = 1;
+        k1 = 2;
       } else {
         continue;
       }
@@ -1993,7 +2781,9 @@ int main(int argc, char** argv) {
     for (int oi = p.op_begin; oi < p.op_end; ++oi) {
       const stanli::Op& op = g.ops[oi];
       if (op.opcode == stanli::OP_GATHER ||
-          op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF) {
+          op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF ||
+          op.opcode == stanli::OP_BERNOULLI_LPMF ||
+          op.opcode == stanli::OP_BERNOULLI_LOGIT_GLM_LPMF) {
         const std::string nm = "id" + std::to_string(oi);
         idata_names[oi] = nm;
         idatas[nm] = std::vector<int>(op.idata, op.idata + op.n_idata);
@@ -2005,28 +2795,36 @@ int main(int argc, char** argv) {
     const std::string sym = "fortk_r_" + p.key;
     const bool have = !skip_cache && ::access(sofile.c_str(), R_OK) == 0;
 
-    double t1 = now_s();
     size_t c_bytes = 0;
     if (!have) {
-      std::string ctext = emit_region_c(g, L, p, fill_slots, idata_names, idatas);
+      bool vm = false;
+      std::string ctext =
+          emit_region_c(g, L, p, fill_slots, idata_names, idatas, false, &vm);
       c_bytes = ctext.size();
       {
         std::ofstream f(cfile);
         f << ctext;
         if (!f) reject("cannot write " + cfile);
       }
-      const double dt = compile_so(cc, cfile, sofile);
-      t_clang += dt;
+      pool.submit(cc, cfile, sofile, vm);
       ++misses;
-      std::printf("REGION %zu key=%s ops=%d scratch=%lld c_bytes=%zu clang_s=%.3f miss\n",
+      std::printf("REGION %zu key=%s ops=%d scratch=%lld c_bytes=%zu%s\n",
                   r, p.key.c_str(), p.op_end - p.op_begin,
-                  (long long)p.scratch_len, c_bytes, dt);
+                  (long long)p.scratch_len, c_bytes, vm ? " vecmath" : "");
     } else {
       ++hits;
       std::printf("REGION %zu key=%s ops=%d scratch=%lld hit\n", r, p.key.c_str(),
                   p.op_end - p.op_begin, (long long)p.scratch_len);
     }
-    t1 = now_s();
+  }
+  pool.drain();
+  t_clang = pool.total;
+
+  for (size_t r = 0; r < plans.size(); ++r) {
+    RegionPlan& p = plans[r];
+    const std::string sofile = cachedir + "/" + p.key + ".so";
+    const std::string sym = "fortk_r_" + p.key;
+    double t1 = now_s();
     void* h = ::dlopen(sofile.c_str(), RTLD_NOW);
     if (!h) reject(std::string("dlopen: ") + ::dlerror());
     auto art = std::make_shared<RegionArtifact>();
@@ -2112,7 +2910,7 @@ int main(int argc, char** argv) {
           eligible = false;  // `res` local must stay single-assignment
     if (eligible) {
       RegionPlan& p = plans[0];
-      const std::string dkey = p.key + "-d2";
+      const std::string dkey = p.key + "-d3";
       const std::string sofile = cachedir + "/" + dkey + ".so";
       const std::string cfile = cachedir + "/" + dkey + ".c";
       const bool have = !skip_cache && ::access(sofile.c_str(), R_OK) == 0;
@@ -2124,22 +2922,25 @@ int main(int argc, char** argv) {
         for (int oi = p.op_begin; oi < p.op_end; ++oi) {
           const stanli::Op& op = g.ops[oi];
           if (op.opcode == stanli::OP_GATHER ||
-              op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF) {
+              op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF ||
+              op.opcode == stanli::OP_BERNOULLI_LPMF ||
+              op.opcode == stanli::OP_BERNOULLI_LOGIT_GLM_LPMF) {
             const std::string nm = "id" + std::to_string(oi);
             idata_names[oi] = nm;
             idatas[nm] =
                 std::vector<int>(op.idata, op.idata + op.n_idata);
           }
         }
+        bool vm = false;
         const std::string ctext =
-            emit_region_c(g, L, p, fill_slots, idata_names, idatas, true);
+            emit_region_c(g, L, p, fill_slots, idata_names, idatas, true, &vm);
         c_bytes = ctext.size();
         {
           std::ofstream f(cfile);
           f << ctext;
           if (!f) reject("cannot write " + cfile);
         }
-        tdc = compile_so(cc, cfile, sofile);
+        tdc = compile_so(cc, cfile, sofile, vm);
       }
       void* dh = ::dlopen(sofile.c_str(), RTLD_NOW);
       if (!dh) reject(std::string("dlopen direct: ") + ::dlerror());

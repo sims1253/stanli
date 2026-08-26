@@ -567,6 +567,11 @@ endif()
 # Additive lane tool; see the apin workspace logs/fortk-f4.md.
 add_executable(fortk_t1r tools/fortk/regions.cpp tests/tbb_stub.cpp)
 target_link_libraries(fortk_t1r PRIVATE stanli)
+# F-7 (T2): absolute path to the vendored vecmath.{h,c} kernels, so emitted
+# region code that #includes "vecmath.h" compiles with -I<dir> and links the
+# kernel TU into the same .so (FORTK_VECMATH_DIR env overrides at runtime).
+target_compile_definitions(fortk_t1r PRIVATE
+  FORTK_VECMATH_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tools/fortk")
 if(FORTK_CLANG)
   # `es` is the centered eight-schools fixture: 8 supported ops -> 1 region,
   # exercising CONSTRAIN_LOWER, MUL/ADD broadcast, recorder densities and
