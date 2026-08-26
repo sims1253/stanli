@@ -34,6 +34,8 @@
 #include <vector>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -567,17 +569,47 @@ void emit_normal_id_glm(Emitter& em, const stanli::Op& op, int oi) {
   em.emit("{ /* op " + std::to_string(oi) + " NORMAL_ID_GLM_LPDF N=" +
           std::to_string(N) + " D=" + std::to_string(D) + " */");
   em.emit("  const double isig = 1.0 / " + em.sref(sg) + ";");
-  em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++) {");
-  em.emit("    double m = 0.0;");
-  em.emit("    for (int c = 0; c < " + std::to_string(D) +
-          "; c++) m += " + em.aref(x, "c * " + std::to_string(N) + " + n") +
-          " * " + em.aref(be, "c") + ";");
-  em.emit("    " + ys + "[n] = ((" + em.aref(y, "n") + " - m) - " +
+  // Column-at-a-time axpy into m[], exactly how Eigen's col-major GEMV
+  // evaluates x*beta (ascending-c accumulation per element, starting from
+  // zero — bitwise identical to the row-at-a-time form, but contiguous in
+  // n and an elementwise update clang can vectorize without reassociation).
+  em.emit("  { double m[" + std::to_string(N) + "];");
+  em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) m[n] = 0.0;");
+  em.emit("    for (int c = 0; c < " + std::to_string(D) + "; c++) {");
+  em.emit("      const double b = " + em.aref(be, "c") + ";");
+  em.emit("      const double* col = " +
+          (em.is_fill(x) && em.len(x) > 1
+               ? "fk" + std::to_string(x) + " + (c * " + std::to_string(N) + ")"
+               : "v" + std::to_string(em.L.off[x]) + " + (c * " +
+                     std::to_string(N) + ")") +
+          ";");
+  em.emit("      for (int n = 0; n < " + std::to_string(N) +
+          "; n++) m[n] += col[n] * b;");
+  em.emit("    }");
+  em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
+  em.emit("      " + ys + "[n] = ((" + em.aref(y, "n") + " - m[n]) - " +
           em.aref(al, "0") + ") * isig;");
   em.emit("  }");
   em.emit("  { double s = 0.0;");
-  em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) s += " + ys +
-          "[n] * " + ys + "[n];");
+  if (N >= 32) {
+    // 4-lane unrolled: clang's SLP vectorizer turns this into one YMM
+    // accumulator without -ffast-math (4 independent chains). The executor
+    // computes this same reduction through Eigen's redux, which is itself
+    // reassociated — there is no ascending-order band to preserve here; the
+    // 1e-9 verification gate is the arbiter.
+    em.emit("    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+    em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+    em.emit("      s0 += " + ys + "[n] * " + ys + "[n];");
+    em.emit("      s1 += " + ys + "[n+1] * " + ys + "[n+1];");
+    em.emit("      s2 += " + ys + "[n+2] * " + ys + "[n+2];");
+    em.emit("      s3 += " + ys + "[n+3] * " + ys + "[n+3]; }");
+    em.emit("    s = ((s0 + s1) + s2) + s3;");
+    em.emit("    for (; n < " + std::to_string(N) + "; n++) s += " + ys +
+            "[n] * " + ys + "[n];");
+  } else {
+    em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) s += " +
+            ys + "[n] * " + ys + "[n];");
+  }
   em.emit("    " + qs + " = s; }");
   em.emit("  double lp = 0.0;");
   if (!propto)
@@ -600,26 +632,60 @@ void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
   if (!(ay || aa || ab || as)) return;
   const std::string ys = "y" + std::to_string(oi);
   const std::string qs = "q" + std::to_string(oi);
+  const std::string t = "t" + std::to_string(oi);
   em.emit("{ /* op " + std::to_string(oi) + " NORMAL_ID_GLM bwd */");
   em.emit("  const double d = a[" + std::to_string(em.L.adj_off[op.out]) + "] + 0.0;");
   em.emit("  const double isig = 1.0 / " + em.sref(sg) + ";");
+  // mu_derivative[n] = inv_sigma * y_scaled[n], shared by every partial.
+  em.emit("  double " + t + "[" + std::to_string(N) + "];");
+  em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++) " + t +
+          "[n] = isig * " + ys + "[n];");
   if (ay) {
     em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++)");
-    em.emit("    " + em.aref_adj(y, "n") + " += d * (-(isig * " + ys + "[n]));");
+    em.emit("    " + em.aref_adj(y, "n") + " += d * (-" + t + "[n]);");
   }
   if (aa) {
-    em.emit("  { double s = 0.0;");
-    em.emit("    for (int n = 0; n < " + std::to_string(N) +
-            "; n++) s += isig * " + ys + "[n];");
-    em.emit("    " + em.aref_adj(al, "0") + " += d * s; }");
+    if (N >= 32) {
+      em.emit("  { double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+      em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+      em.emit("      s0 += " + t + "[n]; s1 += " + t + "[n+1]; s2 += " + t +
+              "[n+2]; s3 += " + t + "[n+3]; }");
+      em.emit("    " + em.aref_adj(al, "0") + " += d * (((s0 + s1) + s2) + s3);");
+      em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
+              em.aref_adj(al, "0") + " += d * " + t + "[n]; }");
+    } else {
+      em.emit("  { double s = 0.0;");
+      em.emit("    for (int n = 0; n < " + std::to_string(N) +
+              "; n++) s += " + t + "[n];");
+      em.emit("    " + em.aref_adj(al, "0") + " += d * s; }");
+    }
   }
   if (ab) {
+    // Per-column dot with 4 independent accumulator chains (vectorizable
+    // without -ffast-math; the executor's own kernel gets this reduction
+    // from Eigen's reassociated GEMV, so no order band is lost).
+    const std::string xbase = em.is_fill(x) && em.len(x) > 1
+                                  ? "fk" + std::to_string(x)
+                                  : "v" + std::to_string(em.L.off[x]);
     em.emit("  for (int c = 0; c < " + std::to_string(D) + "; c++) {");
-    em.emit("    double acc = 0.0;");
-    em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
-    em.emit("      acc += (isig * " + ys + "[n]) * " +
-            em.aref(x, "c * " + std::to_string(N) + " + n") + ";");
-    em.emit("    " + em.aref_adj(be, "c") + " += d * acc;");
+    em.emit("    const double* xc = " + xbase + " + (c * " +
+            std::to_string(N) + ");");
+    if (N >= 32) {
+      em.emit("    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+      em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+      em.emit("      s0 += " + t + "[n] * xc[n];");
+      em.emit("      s1 += " + t + "[n+1] * xc[n+1];");
+      em.emit("      s2 += " + t + "[n+2] * xc[n+2];");
+      em.emit("      s3 += " + t + "[n+3] * xc[n+3]; }");
+      em.emit("    " + em.aref_adj(be, "c") + " += d * (((s0 + s1) + s2) + s3);");
+      em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
+              em.aref_adj(be, "c") + " += d * (" + t + "[n] * xc[n]);");
+    } else {
+      em.emit("    double acc = 0.0;");
+      em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
+      em.emit("      acc += " + t + "[n] * xc[n];");
+      em.emit("    " + em.aref_adj(be, "c") + " += d * acc;");
+    }
     em.emit("  }");
   }
   if (as) {
@@ -914,6 +980,10 @@ int main(int argc, char** argv) {
   }
 
   // 3. Layout mirror + emission (graph copy: bind_ mutates offsets).
+  {
+    // mkdir -p the outdir (single level is all we ever need).
+    ::mkdir(outdir.c_str(), 0755);
+  }
   stanli::Graph g = cm.graph;
   Layout L;
   L.build(g, cm);
@@ -1040,19 +1110,19 @@ int main(int argc, char** argv) {
           break;
       }
     }
-    // calibrate to ~0.4 s per timed rep.
+    // calibrate: ~1 s per timed arm.
     int64_t iters = 0;
     {
       auto t0 = std::chrono::steady_clock::now();
       while (std::chrono::steady_clock::now() - t0 <
-             std::chrono::milliseconds(200)) {
+             std::chrono::milliseconds(250)) {
         for (int i = 0; i < 100; ++i) {
           sink += ex.gradient(grad.data());
           fn(theta.data(), (int)np, grad.data(), &le);
         }
         iters += 100;
       }
-      iters = std::max<int64_t>(1000, iters * 2);
+      iters = std::min<int64_t>(20000000, std::max<int64_t>(1000, iters * 4));
     }
     std::vector<double> ex_ns(3), em_ns(3);
     for (int rep = 0; rep < 3; ++rep) {
