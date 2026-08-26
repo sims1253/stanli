@@ -309,6 +309,12 @@ bool dense_alone(uint16_t opcode) {
 // ---------------------------------------------------------------------------
 // Carve plan.
 // ---------------------------------------------------------------------------
+// F-7 obs-chain (see detect_obs_chain below): the five producer ops fused
+// into a bernoulli_logit vector loop.
+struct ObsChain {
+  int mul = -1, sub = -1, ga = -1, gm0 = -1, gm1 = -1;  // op indices
+};
+
 struct RegionPlan {
   int op_begin = 0, op_end = 0;  // [begin, end) into ORIGINAL ops
   std::vector<int> internal;     // defined in, consumed only in
@@ -329,7 +335,98 @@ struct RegionPlan {
   int64_t scratch_len = 0;
   int64_t iadj_base = 0, iadj_len = 0;
   std::string key;
+  // F-7 obs-chain fusion (hier_2pl class): BERN_LOGIT(th) where
+  // th = MUL(GATHER(a), SUB(GATHER(m0), GATHER(m1))) with every
+  // intermediate internal + single-consumer fuses the five ops into the
+  // bernoulli vector loop (F-5's hier_2pl_vec structure).
+  std::map<int, ObsChain> obs_chains;  // bern_oi -> chain
+  std::set<int> fused_away;            // the 5 producer op indices
 };
+
+// Detect the pattern for the bernoulli op at bern_oi. Fails closed on any
+// deviation (extra consumers, non-internal intermediates, wrong opcodes).
+bool detect_obs_chain(const stanli::Graph& g, const RegionPlan& p, int bern_oi,
+                      ObsChain& c) {
+  using namespace stanli;
+  const auto& bern = g.ops[bern_oi];
+  if (bern.opcode != OP_BERNOULLI_LOGIT_LPMF || bern.n_in != 1) return false;
+  if (bern.n_idata < 8) return false;  // vector path only
+  const int th = bern.in[0];
+  if (!p.val_off.count(th)) return false;  // theta internal
+  // Producer of th must be a MUL inside the region.
+  int mul_oi = -1;
+  for (int i = p.op_begin; i < p.op_end; ++i)
+    if (g.ops[i].opcode == OP_MUL && g.ops[i].out == th) {
+      if (mul_oi >= 0) return false;
+      mul_oi = i;
+    }
+  if (mul_oi < 0) return false;
+  const auto& mop = g.ops[mul_oi];
+  // Single-consumer check for a slot (within the region).
+  auto single_consumer = [&](int s, int want) -> bool {
+    int cnt = 0, cons = -1;
+    for (int i = p.op_begin; i < p.op_end; ++i)
+      for (int k = 0; k < g.ops[i].n_in; ++k)
+        if (g.ops[i].in[k] == s) {
+          ++cnt;
+          cons = i;
+        }
+    return cnt == 1 && cons == want;
+  };
+  if (!single_consumer(th, bern_oi)) return false;
+  // Identify the MUL operands: one GATHER out, one SUB out (either order).
+  auto producer = [&](int s, uint16_t code) -> int {
+    int w = -1;
+    for (int i = p.op_begin; i < p.op_end; ++i)
+      if (g.ops[i].opcode == code && g.ops[i].out == s) {
+        if (w >= 0) return -2;
+        w = i;
+      }
+    return w;
+  };
+  int ga = -1, sub_oi = -1, a_slot = -1, d_slot = -1;
+  for (int k = 0; k < 2; ++k) {
+    const int s = mop.in[k];
+    if (!p.val_off.count(s)) return false;
+    const int gw = producer(s, OP_GATHER);
+    const int sw = producer(s, OP_SUB);
+    if (gw >= 0 && sw < 0) {
+      if (ga >= 0) return false;
+      ga = gw;
+      a_slot = s;
+    } else if (sw >= 0 && gw < 0) {
+      if (sub_oi >= 0) return false;
+      sub_oi = sw;
+      d_slot = s;
+    } else {
+      return false;
+    }
+  }
+  if (ga < 0 || sub_oi < 0) return false;
+  const auto& sop = g.ops[sub_oi];
+  const int gm0 = producer(sop.in[0], OP_GATHER);
+  const int gm1 = producer(sop.in[1], OP_GATHER);
+  if (gm0 < 0 || gm1 < 0) return false;
+  if (!single_consumer(a_slot, mul_oi) || !single_consumer(d_slot, mul_oi))
+    return false;
+  if (!single_consumer(sop.in[0], sub_oi) || !single_consumer(sop.in[1], sub_oi))
+    return false;
+  if (!p.val_off.count(sop.in[0]) || !p.val_off.count(sop.in[1]))
+    return false;
+  // Sources must be distinct from the intermediates.
+  const int sA = g.ops[ga].in[0], sM0 = g.ops[gm0].in[0],
+            sM1 = g.ops[gm1].in[0];
+  for (int s : {sA, sM0, sM1})
+    if (s == th || s == a_slot || s == d_slot || s == sop.in[0] ||
+        s == sop.in[1])
+      return false;
+  c.mul = mul_oi;
+  c.sub = sub_oi;
+  c.ga = ga;
+  c.gm0 = gm0;
+  c.gm1 = gm1;
+  return true;
+}
 
 std::vector<RegionPlan> carve(const stanli::Graph& g,
                               const std::set<int>& fill_slots) {
@@ -2117,6 +2214,160 @@ void emit_bernoulli_logit_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
   emit_density_bwd(em, op, oi, 3);
 }
 
+// F-7 obs-chain fusion (hier_2pl class; F-5's hier_2pl_vec structure): the
+// pattern BERN_LOGIT(MUL(GATHER(a), SUB(GATHER(m0), GATHER(m1)))) with
+// single-consumer internals emits as ONE loop pair. Forward gathers
+// a[i1]/m0[i2]/m1[i3] straight into the nt4/sg4 registers (the five local
+// 19200-array round-trips and their spill memcpys vanish); the partials
+// still land in the b_p temp. Backward recomputes a/d from the (tiny,
+// L1-resident) source arrays — exactly F-5's pass-3 — and scatters the
+// chain's adjoints in one pass:
+//   db = d_bern * p[i]
+//   adj_a_src[i1]   += db * (m0[i2] - m1[i3])
+//   adj_m0_src[i2]  += db * a[i1]
+//   adj_m1_src[i3]  -= db * a[i1]
+// which is bit-identical to the unfused five-op backward (every
+// intermediate adjoint cell was single-assignment, so collapsing the chain
+// cannot change an accumulation).
+void emit_bernoulli_logit_fused(Emitter& em, const stanli::Op& op, int oi,
+                                const std::string& id, const ObsChain& c) {
+  const stanli::Op& gop_a = em.g.ops[c.ga];
+  const stanli::Op& gop_m0 = em.g.ops[c.gm0];
+  const stanli::Op& gop_m1 = em.g.ops[c.gm1];
+  const int srcA = gop_a.in[0], srcM0 = gop_m0.in[0], srcM1 = gop_m1.in[0];
+  const std::string idA = "id" + std::to_string(c.ga);
+  const std::string idM0 = "id" + std::to_string(c.gm0);
+  const std::string idM1 = "id" + std::to_string(c.gm1);
+  const int64_t n = op.n_idata;
+  const bool at = em.arg_needs_partial(op, 0);
+  const std::string P = "b" + std::to_string(oi);
+  em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LOGIT_LPMF n=" +
+          std::to_string(n) + " OBS-FUSED (ops " + std::to_string(c.ga) +
+          "," + std::to_string(c.gm0) + "," + std::to_string(c.gm1) + "," +
+          std::to_string(c.sub) + "," + std::to_string(c.mul) + ") */");
+  em.uses_vecmath = true;
+  em.emit("  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int i = 0;");
+  em.emit("  double nt4[4] __attribute__((aligned(32)));");
+  em.emit("  double sg4[4] __attribute__((aligned(32)));");
+  em.emit("  double lp4[4] __attribute__((aligned(32)));");
+  em.emit("  double ad4[4] __attribute__((aligned(32)));");
+  em.emit("  const __m256d vzero = _mm256_setzero_pd();");
+  em.emit("  const __m256d vone = _mm256_set1_pd(1.0);");
+  em.emit("  const __m256d vcut = _mm256_set1_pd(20.0);");
+  em.emit("  const __m256d mcut = _mm256_set1_pd(-20.0);");
+  em.emit("  for (; i + 3 < " + std::to_string(n) + "; i += 4) {");
+  for (int lane = 0; lane < 4; ++lane) {
+    const std::string li = "i+" + std::to_string(lane);
+    em.emit("    { const double aa = " + em.vref(srcA, idA + "[" + li + "]") +
+            ";");
+    em.emit("      const double dd = " + em.vref(srcM0, idM0 + "[" + li + "]") +
+            " - " + em.vref(srcM1, idM1 + "[" + li + "]") + ";");
+    em.emit("      const double sg = (double)(" + id + "[" + li +
+            "] ? 1 : -1);");
+    em.emit("      sg4[" + std::to_string(lane) + "] = sg;");
+    em.emit("      nt4[" + std::to_string(lane) + "] = sg * (aa * dd); }");
+  }
+  em.emit("    {");
+  em.emit("      const __m256d nth = _mm256_load_pd(nt4);");
+  em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+  em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, nth));");
+  em.emit("      const __m256d hi = _mm256_cmp_pd(nth, vcut, _CMP_GT_OQ);");
+  em.emit("      const __m256d lo = _mm256_cmp_pd(nth, mcut, _CMP_LT_OQ);");
+  em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+  em.emit("      const __m256d adjm = _mm256_mul_pd(");
+  em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+  em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+  em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, nth, lo);");
+  em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+  em.emit("      __m256d adjv = _mm256_blendv_pd(adjm, sg, lo);");
+  em.emit("      adjv = _mm256_blendv_pd(adjv, negemn, hi);");
+  em.emit("      _mm256_store_pd(lp4, lpv);");
+  em.emit("      _mm256_store_pd(ad4, adjv);");
+  em.emit("    }");
+  em.emit("    s0 += lp4[0]; s1 += lp4[1]; s2 += lp4[2]; s3 += lp4[3];");
+  if (at) {
+    em.emit("    " + em.temp(P + "_p", "i+0") + " = ad4[0];");
+    em.emit("    " + em.temp(P + "_p", "i+1") + " = ad4[1];");
+    em.emit("    " + em.temp(P + "_p", "i+2") + " = ad4[2];");
+    em.emit("    " + em.temp(P + "_p", "i+3") + " = ad4[3];");
+  }
+  em.emit("  }");
+  em.emit("  if (i < " + std::to_string(n) + ") {");
+  em.emit("    const int rem = " + std::to_string(n) + " - i;");
+  for (int lane = 0; lane < 4; ++lane) {
+    const std::string li = "i+" + std::to_string(lane);
+    em.emit("    nt4[" + std::to_string(lane) + "] = (" +
+            std::to_string(lane) + " < rem)");
+    em.emit("        ? (double)(" + id + "[" + li + "] ? 1 : -1) * (" +
+            em.vref(srcA, idA + "[" + li + "]") + " * (" +
+            em.vref(srcM0, idM0 + "[" + li + "]") + " - " +
+            em.vref(srcM1, idM1 + "[" + li + "]") + ")) : 0.0;");
+    em.emit("    sg4[" + std::to_string(lane) + "] = (" +
+            std::to_string(lane) + " < rem) ? (double)(" + id + "[" + li +
+            "] ? 1 : -1) : 1.0;");
+  }
+  em.emit("    {");
+  em.emit("      const __m256d nth = _mm256_load_pd(nt4);");
+  em.emit("      const __m256d sg = _mm256_load_pd(sg4);");
+  em.emit("      const __m256d emn = vexp_pd(_mm256_sub_pd(vzero, nth));");
+  em.emit("      const __m256d hi = _mm256_cmp_pd(nth, vcut, _CMP_GT_OQ);");
+  em.emit("      const __m256d lo = _mm256_cmp_pd(nth, mcut, _CMP_LT_OQ);");
+  em.emit("      const __m256d lpm = _mm256_sub_pd(vzero, vlog1p_pd(emn));");
+  em.emit("      const __m256d adjm = _mm256_mul_pd(");
+  em.emit("          sg, _mm256_div_pd(emn, _mm256_add_pd(emn, vone)));");
+  em.emit("      const __m256d negemn = _mm256_sub_pd(vzero, emn);");
+  em.emit("      __m256d lpv = _mm256_blendv_pd(lpm, nth, lo);");
+  em.emit("      lpv = _mm256_blendv_pd(lpv, negemn, hi);");
+  em.emit("      __m256d adjv = _mm256_blendv_pd(adjm, sg, lo);");
+  em.emit("      adjv = _mm256_blendv_pd(adjv, negemn, hi);");
+  em.emit("      _mm256_store_pd(lp4, lpv);");
+  em.emit("      _mm256_store_pd(ad4, adjv);");
+  em.emit("    }");
+  em.emit("    double s = 0.0;");
+  em.emit("    for (int k = 0; k < rem; k++) s += lp4[k];");
+  if (at)
+    em.emit("    for (int k = 0; k < rem; k++) " + em.temp(P + "_p", "i+k") +
+            " = ad4[k];");
+  em.emit("    " + em.vref(op.out, "0") + " = (((s0 + s1) + s2) + s3) + s;");
+  em.emit("  } else {");
+  em.emit("    " + em.vref(op.out, "0") + " = ((s0 + s1) + s2) + s3;");
+  em.emit("  }");
+  em.emit("}");
+}
+
+void emit_bernoulli_logit_fused_bwd(Emitter& em, const stanli::Op& op, int oi,
+                                    const ObsChain& c) {
+  const stanli::Op& gop_a = em.g.ops[c.ga];
+  const stanli::Op& gop_m0 = em.g.ops[c.gm0];
+  const stanli::Op& gop_m1 = em.g.ops[c.gm1];
+  const int srcA = gop_a.in[0], srcM0 = gop_m0.in[0], srcM1 = gop_m1.in[0];
+  const std::string idA = "id" + std::to_string(c.ga);
+  const std::string idM0 = "id" + std::to_string(c.gm0);
+  const std::string idM1 = "id" + std::to_string(c.gm1);
+  const int64_t n = op.n_idata;
+  const std::string P = "b" + std::to_string(oi);
+  const bool aA = !em.aref_adj(srcA, "0").empty();
+  const bool aM0 = !em.aref_adj(srcM0, "0").empty();
+  const bool aM1 = !em.aref_adj(srcM1, "0").empty();
+  if (!aA && !aM0 && !aM1) return;
+  em.emit("{ /* BERNOULLI_LOGIT OBS-FUSED bwd (chain " + std::to_string(c.mul) +
+          ") */");
+  em.emit("  const double d = " + em.aref_adj(op.out, "0") + " + 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) {");
+  em.emit("    const int i1 = " + idA + "[i];");
+  em.emit("    const int i2 = " + idM0 + "[i];");
+  em.emit("    const int i3 = " + idM1 + "[i];");
+  em.emit("    const double db = d * " + em.temp(P + "_p", "i") + ";");
+  em.emit("    const double aa = " + em.vref(srcA, "i1") + ";");
+  em.emit("    const double dd = " + em.vref(srcM0, "i2") + " - " +
+          em.vref(srcM1, "i3") + ";");
+  if (aA) em.emit("    " + em.aref_adj(srcA, "i1") + " += db * dd;");
+  if (aM0) em.emit("    " + em.aref_adj(srcM0, "i2") + " += db * aa;");
+  if (aM1) em.emit("    " + em.aref_adj(srcM1, "i3") + " -= db * aa;");
+  em.emit("  }");
+  em.emit("}");
+}
+
 // ---------------------------------------------------------------------------
 // Per-op scratch temporaries.
 // ---------------------------------------------------------------------------
@@ -2246,6 +2497,7 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
             std::to_string(L.off[s]) + ", sizeof(double) * " +
             std::to_string(g.slots[s].len) + ");");
   for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+    if (p.fused_away.count(oi)) continue;  // emitted inside the fused loop
     const stanli::Op& op = g.ops[oi];
     using namespace stanli;
     switch (op.opcode) {
@@ -2269,7 +2521,11 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       case OP_MULTI_NORMAL_CHOL_LPDF: emit_mvn_chol(em, op, oi); break;
       case OP_LKJ_CORR_CHOL_LPDF: emit_lkj_chol(em, op, oi); break;
       case OP_BERNOULLI_LOGIT_LPMF:
-        emit_bernoulli_logit(em, op, oi, idata_names[oi]);
+        if (p.obs_chains.count(oi))
+          emit_bernoulli_logit_fused(em, op, oi, idata_names[oi],
+                                     p.obs_chains.at(oi));
+        else
+          emit_bernoulli_logit(em, op, oi, idata_names[oi]);
         break;
       case OP_SET_INDEX: emit_set_index(em, op, oi); break;
       case OP_SET_INDEX_INPLACE: emit_set_index_inplace(em, op, oi); break;
@@ -2349,6 +2605,7 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
   // ---- backward ----
   em.fwd_mode = false;
   for (int oi = p.op_end; oi-- > p.op_begin;) {
+    if (p.fused_away.count(oi)) continue;  // emitted inside the fused bwd
     const stanli::Op& op = g.ops[oi];
     using namespace stanli;
     switch (op.opcode) {
@@ -2372,7 +2629,10 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       case OP_MULTI_NORMAL_CHOL_LPDF: emit_mvn_chol_bwd(em, op, oi); break;
       case OP_LKJ_CORR_CHOL_LPDF: emit_lkj_chol_bwd(em, op, oi); break;
       case OP_BERNOULLI_LOGIT_LPMF:
-        emit_bernoulli_logit_bwd(em, op, oi, idata_names[oi]);
+        if (p.obs_chains.count(oi))
+          emit_bernoulli_logit_fused_bwd(em, op, oi, p.obs_chains.at(oi));
+        else
+          emit_bernoulli_logit_bwd(em, op, oi, idata_names[oi]);
         break;
       case OP_SET_INDEX: emit_set_index_bwd(em, op); break;
       case OP_SET_INDEX_INPLACE: emit_set_index_inplace_bwd(em, op); break;
@@ -2621,7 +2881,7 @@ int main(int argc, char** argv) {
   }
   stanli::register_fortk_region_kernel();
 
-  const std::string emitter_version = "fortk-t2r-v3";
+  const std::string emitter_version = "fortk-t2r-v4";
 
   double t0 = now_s();
   std::string tmir;
@@ -2722,6 +2982,15 @@ int main(int argc, char** argv) {
     // [per-op temps]. Internal adjoints are a bwd-local array, indexed
     // from 0.
     for (int s : p.internal) p.val_off[s] = L.off[s];
+    // F-7 obs-chain fusion: detect before the bwd-value scan so fused-away
+    // ops stop spilling and the chain's source slots start.
+    for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+      ObsChain c;
+      if (detect_obs_chain(g, p, oi, c)) {
+        p.obs_chains[oi] = c;
+        for (int f : {c.ga, c.gm0, c.gm1, c.sub, c.mul}) p.fused_away.insert(f);
+      }
+    }
     int64_t off = 0;
     for (int s : p.snap) {
       p.snap_off[s] = off;
@@ -2731,6 +3000,7 @@ int main(int argc, char** argv) {
     // other-operand, GEMM A/B, nid_glm sigma, CHOL_CORR raw input, and
     // CONSTRAIN_LU's two bounds (clu_bwd rereads them elementwise).
     for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+      if (p.fused_away.count(oi)) continue;
       const stanli::Op& op = g.ops[oi];
       int k0 = 0, k1 = -1;  // inclusive arg range to snapshot
       if (op.opcode == stanli::OP_MUL || op.opcode == stanli::OP_FMA ||
@@ -2751,6 +3021,13 @@ int main(int argc, char** argv) {
       }
       for (int k = k0; k <= k1 && k < op.n_in; ++k)
         if (p.val_off.count(op.in[k])) p.bwd_val_snap.insert(op.in[k]);
+    }
+    // The fused backward recomputes a/d from the chain's source slots
+    // (F-5 pass-3), so their values must survive into the reverse sweep.
+    for (const auto& [boi, c] : p.obs_chains) {
+      (void)boi;
+      for (int s : {g.ops[c.ga].in[0], g.ops[c.gm0].in[0], g.ops[c.gm1].in[0]})
+        if (p.val_off.count(s)) p.bwd_val_snap.insert(s);
     }
     for (int s : p.bwd_val_snap) {
       p.ivsnap_off[s] = off;
