@@ -72,6 +72,9 @@ int main(int argc, char** argv) {
     const stanli::Op& op = g.ops[i];
     std::printf("%5zu %-10s v=%02x out=s%d(len%lld)", i, shortname(op.opcode),
                 op.variant, op.out, (long long)g.slots[op.out].len);
+    if (op.out2 >= 0)
+      std::printf(" out2=s%d(len%lld)", op.out2,
+                  (long long)g.slots[op.out2].len);
     std::printf(" in=");
     for (int k = 0; k < op.n_in; ++k) {
       std::printf("%ss%d(l%lld%s)", k ? "," : "", op.in[k],
