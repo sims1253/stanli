@@ -219,6 +219,126 @@ void check_scratch_sizes() {
     check(kv->scratch_size(vals, slots) == 0, "zero eigenvalues scratch");
   if (kV && kV->scratch_size)
     check(kV->scratch_size(vecs, slots) == 0, "zero eigenvectors scratch");
+  check(find_kernel(OP_EIGENDECOMPOSE_SYM) != nullptr,
+        "eigendecompose_sym kernel registered");
+}
+
+// ---- F-13.2: fused eigendecompose_sym (stanc3's eigh fusion) ----------
+// One solver, eigenvectors to out, eigenvalues to out2, both pullbacks
+// accumulating into the one operand adjoint. Parity oracle number one is
+// math's own eigendecompose_sym on var (the combined reverse_pass_callback
+// from math PR #2931); oracle number two is the stock two-op pair in the
+// same graph shape, which is the bit-identity F-13.2 claims at the model
+// level.
+stanli::Graph fused_eigen_graph(int n) {
+  using namespace stanli;
+  Graph g;
+  const int a = g.add_slot(n * n, true);    // 0: parameter matrix
+  const int wv = g.add_slot(n * n, false);  // 1: vector-output weights
+  const int ww = g.add_slot(n, false);      // 2: value-output weights
+  const int out = g.add_slot(n * n, false);  // 3: eigenvectors
+  const int out2 = g.add_slot(n, false);    // 4: eigenvalues
+  const int d1 = g.add_slot(1, false);
+  const int d2 = g.add_slot(1, false);
+  const int lp = g.add_slot(1, false);
+  // add_op parks {n} in the graph-owned idata pool; out2 is set afterwards
+  // because add_op itself has no second-output parameter.
+  const int eigh_idx = g.add_op(OP_EIGENDECOMPOSE_SYM, {a}, out, {n});
+  g.ops[eigh_idx].out2 = out2;
+  g.add_op(OP_DOT, {out, wv}, d1);
+  g.add_op(OP_DOT, {out2, ww}, d2);
+  g.add_op(OP_ADD, {d1, d2}, lp);
+  g.result_slot = lp;
+  return g;
+}
+
+stanli::Graph stock_pair_graph(int n) {
+  using namespace stanli;
+  Graph g;
+  const int a = g.add_slot(n * n, true);
+  const int wv = g.add_slot(n * n, false);
+  const int ww = g.add_slot(n, false);
+  const int out = g.add_slot(n * n, false);
+  const int out2 = g.add_slot(n, false);
+  const int d1 = g.add_slot(1, false);
+  const int d2 = g.add_slot(1, false);
+  const int lp = g.add_slot(1, false);
+  g.add_op(OP_EIGENVECTORS_SYM, {a}, out, {n});
+  g.add_op(OP_EIGENVALUES_SYM, {a}, out2, {n});
+  g.add_op(OP_DOT, {out, wv}, d1);
+  g.add_op(OP_DOT, {out2, ww}, d2);
+  g.add_op(OP_ADD, {d1, d2}, lp);
+  g.result_slot = lp;
+  return g;
+}
+
+class FusedRunner {
+ public:
+  explicit FusedRunner(stanli::Graph g, int n)
+      : n_(n), ex_(std::move(g)) {}
+
+  Result run(const MatD& a, const std::vector<double>& wv,
+             const std::vector<double>& ww) {
+    for (int i = 0; i < n_ * n_; ++i) ex_.params_data()[i] = a.data()[i];
+    std::copy(wv.begin(), wv.end(), ex_.value_ptr(1));
+    std::copy(ww.begin(), ww.end(), ex_.value_ptr(2));
+    Result r;
+    r.grad.resize((size_t)n_ * n_);
+    (void)ex_.gradient(r.grad.data());
+    r.value.assign(ex_.value_ptr(3), ex_.value_ptr(3) + n_ * n_);
+    r.value.insert(r.value.end(), ex_.value_ptr(4), ex_.value_ptr(4) + n_);
+    return r;
+  }
+
+ private:
+  int n_;
+  stanli::Executor ex_;
+};
+
+std::vector<double> reference_fused_grad(const MatD& a,
+                                         const std::vector<double>& wv,
+                                         const std::vector<double>& ww) {
+  stan::math::nested_rev_autodiff nested;
+  const int n = (int)a.rows();
+  VarM av(n, n);
+  for (int i = 0; i < n * n; ++i) av.data()[i] = a.data()[i];
+  auto [V, w] = stan::math::eigendecompose_sym(av);
+  MatD seedV(n, n);
+  for (int i = 0; i < n * n; ++i) seedV.data()[i] = wv[(size_t)i];
+  VecD seedW(n);
+  for (int i = 0; i < n; ++i) seedW(i) = ww[(size_t)i];
+  stan::math::var lp = stan::math::sum(stan::math::elt_multiply(V, seedV)) +
+                       stan::math::sum(stan::math::elt_multiply(w, seedW));
+  stan::math::grad(lp.vi_);
+  std::vector<double> grad((size_t)n * n);
+  for (int i = 0; i < n * n; ++i) grad[(size_t)i] = av.data()[i].adj();
+  return grad;
+}
+
+void compare_fused(const MatD& a, const std::string& name, int n) {
+  const std::vector<double> wv = weights(n * n);
+  const std::vector<double> ww = weights(n);
+  FusedRunner fused(fused_eigen_graph(n), n);
+  const Result got = fused.run(a, wv, ww);
+  // Values: identical solver, so identical bits to the prim references.
+  const std::vector<double> want_vecs = reference_value(stanli::OP_EIGENVECTORS_SYM, a);
+  const std::vector<double> want_vals = reference_value(stanli::OP_EIGENVALUES_SYM, a);
+  for (size_t i = 0; i < (size_t)(n * n); ++i)
+    expect_eq(name + " vectors[" + std::to_string(i) + "]", got.value[i],
+              want_vecs[i]);
+  for (int i = 0; i < n; ++i)
+    expect_eq(name + " values[" + std::to_string(i) + "]",
+              got.value[(size_t)(n * n) + i], want_vals[i]);
+  // Gradient oracle one: math's combined callback on var.
+  const std::vector<double> want = reference_fused_grad(a, wv, ww);
+  for (size_t i = 0; i < got.grad.size(); ++i)
+    expect_eq(name + " grad[" + std::to_string(i) + "]", got.grad[i], want[i]);
+  // Gradient oracle two: the stock two-op pair, bitwise.
+  FusedRunner stock(stock_pair_graph(n), n);
+  const Result got_stock = stock.run(a, wv, ww);
+  for (size_t i = 0; i < got.grad.size(); ++i)
+    expect_eq(name + " stock-pair grad[" + std::to_string(i) + "]",
+              got.grad[i], got_stock.grad[i]);
 }
 
 }  // namespace
@@ -266,6 +386,17 @@ int main() {
   Runner big_vecs(OP_EIGENVECTORS_SYM, 30);
   compare(OP_EIGENVALUES_SYM, "eigenvalues 30x30", big_vals, big);
   compare(OP_EIGENVECTORS_SYM, "eigenvectors 30x30", big_vecs, big);
+
+  // F-13.2 fused eigendecompose_sym: math's var oracle plus the stock
+  // two-op pair as a second, bitwise oracle, at the kronecker sizes and
+  // the degenerate 1x1 and 2x2.
+  compare_fused(a, "fused 3x3 first", 3);
+  compare_fused(b, "fused 3x3 second", 3);
+  compare_fused(scalar, "fused 1x1", 1);
+  MatD two(2, 2);
+  two << 0.3, -1.1, -1.1, 2.9;
+  compare_fused(two, "fused 2x2", 2);
+  compare_fused(big, "fused 30x30", 30);
   check_scratch_sizes();
 
   if (failures == 0) std::printf("test_eigen OK\n");
