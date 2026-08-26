@@ -620,6 +620,15 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
 
+# F-11.2: property tests for the vendored walnutpie MassEstimator and
+# batched Adam. Like runtime/src/walnuts.cpp, this TU includes the
+# walnutpie headers, so it needs the same C++20 + third_party include
+# treatment on top of the standard test wiring.
+stanli_add_test(test_walnuts_adapt)
+set_source_files_properties(tests/test_walnuts_adapt.cpp PROPERTIES
+  COMPILE_OPTIONS "-std=c++20"
+  INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/runtime/third_party)
+
 # The C ABI lives only in the shared library. Test it through that shipped
 # boundary rather than compiling capi.cpp into the C++ unit-test library.
 add_executable(test_capi tests/test_capi.cpp)
