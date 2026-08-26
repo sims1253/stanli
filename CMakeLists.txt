@@ -560,6 +560,26 @@ if(FORTK_CLANG)
     PASS_REGULAR_EXPRESSION "GATE_CORRECTNESS=PASS")
 endif()
 
+# fortk T1-regions (F-4): carve maximal supported-op regions out of the
+# post-pass Graph, emit one fused forward+reverse pair per region, install
+# each as an OP_FORTK_REGION op (kernel registered at tool load through
+# register_kernel), and build the Executor from the rewritten Graph.
+# Additive lane tool; see the apin workspace logs/fortk-f4.md.
+add_executable(fortk_t1r tools/fortk/regions.cpp tests/tbb_stub.cpp)
+target_link_libraries(fortk_t1r PRIVATE stanli)
+if(FORTK_CLANG)
+  # `es` is the centered eight-schools fixture: 8 supported ops -> 1 region,
+  # exercising CONSTRAIN_LOWER, MUL/ADD broadcast, recorder densities and
+  # the ADD_N contraction through a rewritten graph. Same 1e-9 gate.
+  add_test(NAME fortk_t1r_smoke
+           COMMAND fortk_t1r tests/fixtures/es.tmir.sexp
+                   tests/fixtures/es.json ${CMAKE_BINARY_DIR}/fortk_smoke_r
+                   --no-bench
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(fortk_t1r_smoke PROPERTIES
+    PASS_REGULAR_EXPRESSION "GATE_CORRECTNESS=PASS")
+endif()
+
 # Installable: the native sampler, the parity checker, the shared
 # library the language bindings load, and the headers a C++ caller
 # needs. `cmake --install build-rel --prefix ...` is the whole story;

@@ -1,0 +1,2307 @@
+// fortk T1-regions — F-4 (pre-registered in apin WORKLOG.md).
+//
+// Turns the F-3 whole-graph emitter into a system inside stanli: carves
+// MAXIMAL runs of emitter-supported ops out of the post-pass Graph, emits
+// one fused forward+reverse C99 pair per region, compiles with clang
+// (content-keyed on-disk cache), rewrites each region into a single
+// OP_FORTK_REGION op whose kernel (registered at tool load through the
+// existing register_kernel mechanism) calls the emitted pair through the
+// executor's own arenas, and builds the Executor from the rewritten Graph
+// so every existing consumer (gradient, profiling, NUTS) runs fused with
+// zero executor changes.
+//
+// Boundary contract (see logs/fortk-f4.md design section):
+//   * the rewritten Graph keeps the slots vector untouched, so bind_'s
+//     value-arena layout is identical to the unmodified graph's;
+//   * region ops carry n_in == 0 and keep ALL boundary I/O in the udata
+//     RegionArtifact (value-arena offsets, adjoint-arena offsets, lens),
+//     which respects Graph's 6-input ceiling for regions of any width;
+//   * the kernel reconstructs the arena bases from ctx (arena = ctx.out
+//     .data - out0_val_off, adj = ctx.out_adj_vec.data - out0_adj_off);
+//   * live-outs beyond op.out/op.out2 are marked by marker ops (same
+//     opcode, artifact->marker) whose only job is to make bind_ give the
+//     slot an adjoint cell so external consumers can accumulate into it;
+//   * region-internal values/adjoints + per-op temporaries live in the
+//     op's scratch window (the island's snapshot doctrine); boundary
+//     inputs written by surviving ops are snapshotted in the forward.
+//
+// Semantics are transcribed from the ACTUAL kernels (elementwise.cpp,
+// eltwise_expr.cpp, constrain.cpp, matrix_fns.cpp, densities_lpmf.cpp)
+// and the vendored stan-math prim sources -- raw reads only (F-3 lesson).
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/graph.hpp>
+#include <stanli/nuts.hpp>
+#include <stanli/optable.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+namespace {
+
+[[noreturn]] void reject(const std::string& what) {
+  std::fprintf(stderr, "fortk_t1r: REJECT: %s\n", what.c_str());
+  std::exit(3);
+}
+
+std::string slurp(const char* p) {
+  std::ifstream f(p);
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+double now_s() {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// ---------------------------------------------------------------------------
+// Region artifact: the udata payload of an OP_FORTK_REGION op.
+// ---------------------------------------------------------------------------
+struct RegionArtifact {
+  bool marker = false;  // marker ops: forward no-op, backward no-op
+  void (*fwd)(double* arena, double* scratch) = nullptr;
+  void (*bwd)(double* arena, double* adj, double* scratch) = nullptr;
+  // Boundary inputs, in a stable order (all of them; op.in stays empty).
+  std::vector<int64_t> in_val_off;
+  std::vector<int64_t> in_len;
+  std::vector<int64_t> in_adj_off;  // -1: data input, no cell
+  // Live-outs (op.out = [0], op.out2 = [1], markers for the rest).
+  std::vector<int64_t> out_val_off;
+  std::vector<int64_t> out_len;
+  std::vector<int64_t> out_adj_off;
+  // Anchors for reconstructing arena bases from the KernelCtx.
+  int64_t out0_val_off = 0;
+  int64_t out0_adj_off = 0;
+  int64_t scratch_len = 0;
+  // Adjoint cells the region reads or writes (kernel-only bench loop).
+  int64_t adj_span_begin = 0, adj_span_len = 0;
+  // Provenance / cache.
+  std::string key;
+  std::string so_path;
+  void* so_handle = nullptr;
+};
+
+// The registered kernel. Installed through the existing register_kernel
+// mechanism; nothing about the runtime changes when this is not called.
+void region_fwd(stanli::KernelCtx& ctx) {
+  const auto* a = static_cast<const RegionArtifact*>(ctx.udata);
+  if (a->marker || a->fwd == nullptr) return;
+  double* arena = ctx.out.data - a->out0_val_off;
+  a->fwd(arena, ctx.scratch);
+}
+void region_bwd(stanli::KernelCtx& ctx) {
+  const auto* a = static_cast<const RegionArtifact*>(ctx.udata);
+  if (a->marker || a->bwd == nullptr) return;
+  double* arena = ctx.out.data - a->out0_val_off;
+  double* adj = ctx.out_adj_vec.data - a->out0_adj_off;
+  a->bwd(arena, adj, ctx.scratch);
+}
+int64_t region_scratch(const stanli::Op& op, const stanli::Slot*) {
+  return static_cast<const RegionArtifact*>(op.udata)->scratch_len;
+}
+
+}  // namespace
+
+namespace stanli {
+
+// Public so future hosts can install the tier; the tool calls it in main().
+// Nothing about the runtime changes when this is not called: the opcode
+// stays unregistered and no lowering ever produces it.
+void register_fortk_region_kernel() {
+  register_kernel(OP_FORTK_REGION,
+                  Kernel{region_fwd, region_bwd, region_scratch});
+}
+
+}  // namespace stanli
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Layout: byte-for-byte mirror of Executor::bind_ (executor.cpp) over the
+// REWRITTEN graph. Value offsets equal the unmodified graph's because the
+// slots vector is untouched; the adjoint layout is computed from the
+// rewritten op list (region interiors lose their cells).
+// ---------------------------------------------------------------------------
+struct Layout {
+  std::vector<int64_t> off;
+  int64_t n_values = 0;
+  int64_t n_params = 0;
+  std::vector<char> written;
+  std::vector<int64_t> adj_off;
+  int64_t adj_size = 0;
+  int64_t result_adj = -1;
+
+  void build(const stanli::Graph& g) {
+    const size_t ns = g.slots.size();
+    off.assign(ns, 0);
+    int64_t o = 0;
+    for (size_t i = 0; i < ns; ++i)
+      if (g.slots[i].is_param) {
+        off[i] = o;
+        o += g.slots[i].len;
+      }
+    n_params = o;
+    for (size_t i = 0; i < ns; ++i)
+      if (!g.slots[i].is_param) {
+        off[i] = o;
+        o += g.slots[i].len;
+      }
+    n_values = o;
+
+    written.assign(ns, 0);
+    for (const auto& op : g.ops) {
+      written[op.out] = 1;
+      if (op.out2 >= 0) written[op.out2] = 1;
+    }
+    if (g.result_slot >= 0) written[g.result_slot] = 1;
+
+    adj_off.assign(ns, -1);
+    int64_t a = 0;
+    for (size_t i = 0; i < ns; ++i)
+      if (g.slots[i].is_param) {
+        adj_off[i] = a;
+        a += g.slots[i].len;
+      }
+    for (size_t i = 0; i < ns; ++i)
+      if (!g.slots[i].is_param && written[i]) {
+        adj_off[i] = a;
+        a += g.slots[i].len;
+      }
+    adj_size = a;
+    result_adj = g.result_slot >= 0 ? adj_off[g.result_slot] : -1;
+  }
+
+  bool has_adj(int slot) const { return adj_off[slot] >= 0; }
+};
+
+// ---------------------------------------------------------------------------
+// Opcode whitelist + per-op structural constraints.
+// ---------------------------------------------------------------------------
+bool op_supported(const stanli::Op& op) {
+  using namespace stanli;
+  if (op.variant & 0x40u) return false;  // elementwise-lp variant: v1 scope
+  switch (op.opcode) {
+    case OP_CONSTRAIN_LOWER:
+    case OP_FMA:
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_ADD_N:
+    case OP_SLICE:
+    case OP_INDEX:
+    case OP_GATHER:
+    case OP_DIAG_MATRIX:
+    case OP_NORMAL_LPDF:
+    case OP_CAUCHY_LPDF:
+    case OP_EXPONENTIAL_LPDF:
+    case OP_NORMAL_ID_GLM_LPDF:
+      return true;
+    case OP_STUDENT_T_LPDF: {
+      const unsigned mask =
+          op.variant == 0 ? (1u << op.n_in) - 1u : (op.variant & 0x3fu);
+      return ((mask >> 1) & 1u) == 0;  // active nu needs digamma: v1 scope
+    }
+    case OP_GEMM:
+      return op.n_idata == 3 && op.idata[0] <= 8 && op.idata[1] <= 8 &&
+             op.idata[2] <= 8;  // hand-rolled small-dims loops
+    case OP_MULTI_NORMAL_CHOL_LPDF:
+      return op.n_idata == 2 && op.idata[1] == 1;  // single y vector
+    case OP_LKJ_CORR_CHOL_LPDF:
+      return op.n_idata == 1;
+    case OP_CONSTRAIN_CHOL_CORR:
+      return op.n_idata == 4 && op.idata[2] == 2 && op.idata[3] == 2;
+    case OP_BERNOULLI_LOGIT_LPMF:
+      return op.n_in == 1;
+    default:
+      return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Carve plan.
+// ---------------------------------------------------------------------------
+struct RegionPlan {
+  int op_begin = 0, op_end = 0;  // [begin, end) into ORIGINAL ops
+  std::vector<int> internal;     // defined in, consumed only in
+  std::vector<int> live_out;     // defined in, consumed outside or result
+  std::vector<int> live_in;      // consumed in, defined outside
+  std::vector<int> snap;         // live_in subset needing an fwd snapshot
+  // scratch assignment:
+  std::map<int, int64_t> val_off;   // internal slot -> scratch offset
+  std::map<int, int64_t> iadj_off;  // internal slot -> adjoint offset
+  std::map<int, int64_t> snap_off;  // live_in slot -> snapshot offset
+  std::map<std::string, int64_t> temp_off;
+  std::map<std::string, int64_t> temp_len;
+  // Internal slots whose VALUES the backward references (MUL/FMA/GEMM
+  // operand slots): the forward keeps internal values as C locals and
+  // spills exactly these to scratch for the separate backward fn.
+  std::set<int> bwd_val_snap;
+  std::map<int, int64_t> ivsnap_off;
+  int64_t scratch_len = 0;
+  int64_t iadj_base = 0, iadj_len = 0;
+  std::string key;
+};
+
+std::vector<RegionPlan> carve(const stanli::Graph& g,
+                              const std::set<int>& fill_slots) {
+  const int n = (int)g.ops.size();
+  std::vector<std::vector<int>> consumers(g.slots.size());
+  std::vector<std::vector<int>> writers(g.slots.size());
+  for (int i = 0; i < n; ++i) {
+    const auto& op = g.ops[i];
+    writers[op.out].push_back(i);
+    if (op.out2 >= 0) writers[op.out2].push_back(i);
+    for (int k = 0; k < op.n_in; ++k) consumers[op.in[k]].push_back(i);
+  }
+  // Legality guard: params and fills must never be op-written anywhere.
+  for (size_t s = 0; s < g.slots.size(); ++s)
+    if ((g.slots[s].is_param || fill_slots.count((int)s)) && !writers[s].empty())
+      reject("param/fill slot written by an op — carving unsafe");
+
+  // Classify [begin,end) and return whether it is a legal region.
+  auto classify = [&](int begin, int end, RegionPlan& p) -> bool {
+    std::set<int> defs;
+    for (int i = begin; i < end; ++i) {
+      const auto& op = g.ops[i];
+      if (defs.count(op.out) || (op.out2 >= 0 && defs.count(op.out2)))
+        return false;  // redefinition inside the run
+      defs.insert(op.out);
+      if (op.out2 >= 0) defs.insert(op.out2);
+    }
+    for (int i = begin; i < end; ++i) {
+      const auto& op = g.ops[i];
+      for (int k = 0; k < op.n_in; ++k) {
+        const int s = op.in[k];
+        if (!defs.count(s) &&
+            std::find(p.live_in.begin(), p.live_in.end(), s) == p.live_in.end())
+          p.live_in.push_back(s);
+      }
+      for (int s : {op.out, op.out2}) {
+        if (s < 0) continue;
+        const bool inside = std::all_of(
+            consumers[s].begin(), consumers[s].end(),
+            [&](int c) { return c >= begin && c < end; });
+        if (inside && s != g.result_slot)
+          p.internal.push_back(s);
+        else
+          p.live_out.push_back(s);
+      }
+    }
+    if (p.live_out.empty()) return false;
+    for (int s : p.live_in)
+      for (int w : writers[s])
+        if (w < begin || w >= end) {
+          p.snap.push_back(s);
+          break;
+        }
+    return true;
+  };
+
+  // Debug lever: cap region width (FORTK_MAX_REGION_OPS).
+  const int max_ops_env = std::getenv("FORTK_MAX_REGION_OPS")
+                              ? std::atoi(std::getenv("FORTK_MAX_REGION_OPS"))
+                              : 1 << 30;
+  std::vector<RegionPlan> out;
+  int i = 0;
+  while (i < n) {
+    if (!op_supported(g.ops[i])) {
+      ++i;
+      continue;
+    }
+    int j = i;
+    while (j < n && op_supported(g.ops[j]) && j - i < max_ops_env) ++j;
+    // [i, j) is a maximal supported run; shrink from the end until legal.
+    while (j - i >= 2) {
+      RegionPlan p;
+      p.op_begin = i;
+      p.op_end = j;
+      if (classify(i, j, p)) {
+        out.push_back(std::move(p));
+        break;
+      }
+      --j;
+    }
+    i = j;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Emitter. Storage classes:
+//   internal  -> S[val_off] values, S[iadj_off] adjoints
+//   live_out  -> arena[Layout::off] values, adj[Layout::adj_off] adjoints
+//   live_in   -> arena (or snapshot S[snap_off]); adjoints in arena cells
+// ---------------------------------------------------------------------------
+struct Emitter {
+  const stanli::Graph& g;
+  const Layout& L;
+  const RegionPlan& p;
+  const std::set<int>& fill_slots;
+  std::string body;
+  // fwd: internal slot values are C locals (SSA, no stores). bwd: they
+  // are read back from the scratch spill span. Adjoint accessors are
+  // bwd-only (internal adjoints live in a bwd-local array `la`).
+  bool fwd_mode = true;
+
+  bool is_internal(int s) const { return p.val_off.count(s) != 0; }
+  bool is_snap(int s) const {
+    return std::find(p.snap.begin(), p.snap.end(), s) != p.snap.end();
+  }
+  int64_t len(int s) const { return g.slots[s].len; }
+
+  // Value element reference.
+  std::string vref(int s, const std::string& i) {
+    if (is_internal(s)) {
+      if (fwd_mode) {
+        const int64_t o = p.val_off.at(s);
+        return len(s) == 1 ? "v" + std::to_string(o)
+                           : "v" + std::to_string(o) + "[" + i + "]";
+      }
+      if (!p.ivsnap_off.count(s))
+        reject("bwd references unsnapshotted internal slot");
+      const int64_t o = p.ivsnap_off.at(s);
+      return len(s) == 1 ? "S[" + std::to_string(o) + "]"
+                         : "S[" + std::to_string(o) + "+" + i + "]";
+    }
+    if (is_snap(s)) {
+      const int64_t o = p.snap_off.at(s);
+      return len(s) == 1 ? "S[" + std::to_string(o) + "]"
+                         : "S[" + std::to_string(o) + "+" + i + "]";
+    }
+    const int64_t o = L.off[s];
+    return len(s) == 1 ? "arena[" + std::to_string(o) + "]"
+                       : "arena[" + std::to_string(o) + "+" + i + "]";
+  }
+  std::string sv(int s) { return vref(s, "0"); }
+
+  // Pointer to a slot's storage (element 0).
+  std::string vptr(int s) {
+    if (is_internal(s)) return "S + " + std::to_string(p.val_off.at(s));
+    if (is_snap(s)) return "S + " + std::to_string(p.snap_off.at(s));
+    return "arena + " + std::to_string(L.off[s]);
+  }
+
+  // Adjoint element (accumulate with +=). Empty string: no cell.
+  // Internal adjoints live in the bwd fn's local array la[].
+  std::string aref_adj(int s, const std::string& i) {
+    if (is_internal(s)) {
+      if (!p.iadj_off.count(s)) return "";
+      const int64_t o = p.iadj_off.at(s);
+      return len(s) == 1 ? "la[" + std::to_string(o) + "]"
+                         : "la[" + std::to_string(o) + "+" + i + "]";
+    }
+    const int64_t a = L.adj_off[s];
+    if (a < 0) return "";
+    return len(s) == 1 ? "adj[" + std::to_string(a) + "]"
+                       : "adj[" + std::to_string(a) + "+" + i + "]";
+  }
+  std::string out_adj(int s, const std::string& i) { return aref_adj(s, i); }
+
+  std::string temp(const std::string& name) {
+    if (fwd_mode) return "t" + std::to_string(p.temp_off.at(name)) + "[0]";
+    return "S[" + std::to_string(p.temp_off.at(name)) + "]";
+  }
+  std::string temp(const std::string& name, const std::string& i) {
+    if (fwd_mode)
+      return "t" + std::to_string(p.temp_off.at(name)) + "[" + i + "]";
+    return "S[" + std::to_string(p.temp_off.at(name)) + "+" + i + "]";
+  }
+
+  void emit(const std::string& line) { body += "  " + line + "\n"; }
+
+  bool arg_active(const stanli::Op& op, int k) const {
+    const unsigned mask =
+        op.variant == 0 ? (1u << op.n_in) - 1u : (op.variant & 0x3fu);
+    return (mask >> k) & 1u;
+  }
+  bool arg_needs_partial(const stanli::Op& op, int k) const {
+    if (!arg_active(op, k)) return false;
+    const int s = op.in[k];
+    return is_internal(s) ? p.iadj_off.count(s) != 0 : L.has_adj(s);
+  }
+  bool arg_has_cell(const stanli::Op& op, int k) const {
+    const int s = op.in[k];
+    return is_internal(s) ? p.iadj_off.count(s) != 0 : L.has_adj(s);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Per-op emitters.
+// ---------------------------------------------------------------------------
+
+// OP_CONSTRAIN_LOWER (constrain.cpp clower_fwd/clower_bwd).
+void emit_constrain_lower(Emitter& em, const stanli::Op& op, int oi) {
+  const int x = op.in[0], lb = op.in[1];
+  const int64_t n = em.len(x);
+  const bool lb_varies = em.len(lb) > 1;
+  const std::string en = "e" + std::to_string(oi);
+  auto e = [&](const std::string& i) { return em.temp(en, i); };
+  em.emit("{ /* op " + std::to_string(oi) + " CONSTRAIN_LOWER */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) {");
+  em.emit("    " + e("i") + " = exp(" + em.vref(x, "i") + ");");
+  em.emit("    " + em.vref(op.out, "i") + " = " + e("i") + " + " +
+          em.vref(lb, lb_varies ? "i" : "0") + ";");
+  em.emit("  }");
+  em.emit("  { double s = 0.0;");
+  em.emit("    for (int i = 0; i < " + std::to_string(n) +
+          "; i++) s += " + em.vref(x, "i") + ";");
+  em.emit("    " + em.vref(op.out2, "0") + " = s; }");
+  em.emit("}");
+}
+
+void emit_constrain_lower_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  const int x = op.in[0], lb = op.in[1];
+  const int64_t n = em.len(x);
+  const bool lb_varies = em.len(lb) > 1;
+  const std::string en = "e" + std::to_string(oi);
+  auto e = [&](const std::string& i) { return em.temp(en, i); };
+  const std::string ax = em.aref_adj(x, "i");
+  const std::string alb = em.aref_adj(lb, lb_varies ? "i" : "0");
+  em.emit("{ /* CONSTRAIN_LOWER bwd */");
+  const std::string j2 = em.aref_adj(op.out2, "0");
+  em.emit("  const double j = " + (j2.empty() ? "0.0" : j2 + " + 0.0") + ";");
+  if (!ax.empty()) {
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+    em.emit("    " + ax + " += " + em.out_adj(op.out, "i") + " * " + e("i") +
+            " + j;");
+  }
+  if (!alb.empty()) {
+    if (lb_varies) {
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      em.emit("    " + alb + " += " + em.out_adj(op.out, "i") + ";");
+    } else {
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      em.emit("    " + alb + " += " + em.out_adj(op.out, "i") + ";");
+    }
+  }
+  em.emit("}");
+}
+
+// OP_FMA (eltwise_expr.cpp fma_fwd/fma_bwd).
+void emit_fma(Emitter& em, const stanli::Op& op) {
+  const int64_t n = em.len(op.out);
+  em.emit("{ /* FMA */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.vref(op.out, "i") + " = fma(" +
+          em.vref(op.in[0], "i") + ", " + em.vref(op.in[1], "i") + ", " +
+          em.vref(op.in[2], "i") + ");");
+  em.emit("}");
+}
+
+void emit_fma_bwd(Emitter& em, const stanli::Op& op) {
+  const int64_t n = em.len(op.out);
+  const std::string d = n == 1 ? em.out_adj(op.out, "0")
+                               : em.out_adj(op.out, "i");
+  em.emit("{ /* FMA bwd */");
+  for (int k = 0; k < 3; ++k) {
+    if (!em.arg_has_cell(op, k)) continue;
+    const std::string idx = em.len(op.in[k]) == 1 ? "0" : "i";
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+    if (k < 2)
+      em.emit("    " + em.aref_adj(op.in[k], idx) + " += " + d + " * " +
+              em.vref(op.in[1 - k], "i") + ";");
+    else
+      em.emit("    " + em.aref_adj(op.in[k], idx) + " += " + d + ";");
+  }
+  em.emit("}");
+}
+
+// OP_ADD / OP_SUB / OP_MUL (eltwise_expr.cpp; scalar-arg backwards
+// accumulate INTO the cell one element at a time, exactly like the kernels).
+void emit_binop(Emitter& em, const stanli::Op& op, int oi, int kind) {
+  const int64_t n = em.len(op.out);
+  const char* nm = kind == 0 ? "ADD" : kind == 1 ? "SUB" : "MUL";
+  const std::string expr =
+      kind == 2 ? em.vref(op.in[0], "i") + " * " + em.vref(op.in[1], "i")
+                : em.vref(op.in[0], "i") + (kind == 0 ? " + " : " - ") +
+                      em.vref(op.in[1], "i");
+  em.emit("{ /* op " + std::to_string(oi) + " " + nm + " */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.vref(op.out, "i") + " = " + expr + ";");
+  em.emit("}");
+}
+
+void emit_binop_bwd(Emitter& em, const stanli::Op& op, int kind) {
+  const int64_t n = em.len(op.out);
+  const std::string d = n == 1 ? em.out_adj(op.out, "0")
+                               : em.out_adj(op.out, "i");
+  const char* nm = kind == 0 ? "ADD" : kind == 1 ? "SUB" : "MUL";
+  em.emit("{ /* " + std::string(nm) + " bwd */");
+  for (int k = 0; k < 2; ++k) {
+    if (!em.arg_has_cell(op, k)) continue;
+    const int o = op.in[k];
+    const bool scalar_arg = em.len(o) == 1 && n > 1;
+    const std::string sign = (kind == 1 && k == 1) ? "-" : "";
+    std::string term;
+    if (kind == 2)
+      term = d + " * " + em.vref(op.in[1 - k], "i");
+    else
+      term = d;
+    if (scalar_arg) {
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      em.emit("    " + em.aref_adj(o, "0") + " += " + sign + "(" + term +
+              ");");
+    } else {
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      em.emit("    " + em.aref_adj(o, "i") + " += " + sign + "(" + term +
+              ");");
+    }
+  }
+  em.emit("}");
+}
+
+// OP_ADD_N (elementwise.cpp add_n_fwd/add_n_bwd): scalar sum, input order.
+void emit_add_n(Emitter& em, const stanli::Op& op, int oi) {
+  em.emit("{ /* op " + std::to_string(oi) + " ADD_N */");
+  em.emit("  double acc = 0.0;");
+  for (int k = 0; k < op.n_in; ++k)
+    em.emit("  acc += " + em.sv(op.in[k]) + ";");
+  em.emit("  " + em.vref(op.out, "0") + " = acc;");
+  em.emit("}");
+}
+
+void emit_add_n_bwd(Emitter& em, const stanli::Op& op) {
+  em.emit("{ /* ADD_N bwd */");
+  const std::string dcell = em.aref_adj(op.out, "0");
+  if (dcell.empty()) {
+    em.emit("}");
+    return;
+  }
+  em.emit("  const double d = " + dcell + " + 0.0;");
+  for (int k = 0; k < op.n_in; ++k) {
+    const std::string a = em.aref_adj(op.in[k], "0");
+    if (!a.empty()) em.emit("  " + a + " += d;");
+  }
+  em.emit("}");
+}
+
+// OP_SLICE / OP_INDEX / OP_GATHER (elementwise.cpp).
+void emit_slice(Emitter& em, const stanli::Op& op, int oi) {
+  const int64_t n = em.len(op.out);
+  const std::string st = std::to_string(op.idata[0]);
+  em.emit("{ /* op " + std::to_string(oi) + " SLICE */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.vref(op.out, "i") + " = " + em.vref(op.in[0], st + " + i") +
+          ";");
+  em.emit("}");
+}
+void emit_slice_bwd(Emitter& em, const stanli::Op& op) {
+  const int64_t n = em.len(op.out);
+  const std::string st = std::to_string(op.idata[0]);
+  const std::string a = em.aref_adj(op.in[0], st + " + i");
+  if (a.empty()) return;
+  em.emit("{ /* SLICE bwd */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + a + " += " + em.out_adj(op.out, "i") + ";");
+  em.emit("}");
+}
+void emit_index(Emitter& em, const stanli::Op& op, int oi) {
+  em.emit("{ /* op " + std::to_string(oi) + " INDEX */");
+  em.emit("  " + em.vref(op.out, "0") + " = " +
+          em.vref(op.in[0], std::to_string(op.idata[0])) + ";");
+  em.emit("}");
+}
+void emit_index_bwd(Emitter& em, const stanli::Op& op) {
+  const std::string a = em.aref_adj(op.in[0], std::to_string(op.idata[0]));
+  if (a.empty()) return;
+  em.emit("{ /* INDEX bwd */");
+  em.emit("  " + a + " += " + em.out_adj(op.out, "0") + ";");
+  em.emit("}");
+}
+void emit_gather(Emitter& em, const stanli::Op& op, int oi,
+                 const std::string& id) {
+  const int64_t n = em.len(op.out);
+  em.emit("{ /* op " + std::to_string(oi) + " GATHER */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.vref(op.out, "i") + " = " + em.vref(op.in[0], id + "[i]") +
+          ";");
+  em.emit("}");
+}
+void emit_gather_bwd(Emitter& em, const stanli::Op& op, const std::string& id) {
+  const int64_t n = em.len(op.out);
+  if (em.aref_adj(op.in[0], "0").empty()) return;
+  em.emit("{ /* GATHER bwd */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.aref_adj(op.in[0], id + "[i]") + " += " +
+          em.out_adj(op.out, "i") + ";");
+  em.emit("}");
+}
+
+// OP_DIAG_MATRIX (matrix_fns.cpp diag_fwd/diag_bwd).
+void emit_diag_matrix(Emitter& em, const stanli::Op& op, int oi) {
+  const int64_t n = em.len(op.in[0]);
+  em.emit("{ /* op " + std::to_string(oi) + " DIAG_MATRIX */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n * n) + "; i++) " +
+          em.vref(op.out, "i") + " = 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) " +
+          em.vref(op.out, std::to_string(n) + "*i+i") + " = " +
+          em.vref(op.in[0], "i") + ";");
+  em.emit("}");
+}
+void emit_diag_matrix_bwd(Emitter& em, const stanli::Op& op) {
+  const int64_t n = em.len(op.in[0]);
+  if (em.aref_adj(op.in[0], "i").empty()) return;
+  em.emit("{ /* DIAG_MATRIX bwd */");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+  em.emit("    " + em.aref_adj(op.in[0], "i") + " += " +
+          em.out_adj(op.out, std::to_string(n) + "*i+i") + ";");
+  em.emit("}");
+}
+
+// OP_GEMM (matrix_fns.cpp gemm_fwd/gemm_bwd): out = A * B, col-major,
+// idata = {ra, ca, cb}. A(i,k)=a[k*ra+i], B(k,j)=b[j*ca+k], O(i,j)=o[j*ra+i].
+void emit_gemm(Emitter& em, const stanli::Op& op, int oi) {
+  const int ra = op.idata[0], ca = op.idata[1], cb = op.idata[2];
+  const std::string rs = std::to_string(ra), cs = std::to_string(ca),
+                    bs = std::to_string(cb);
+  em.emit("{ /* op " + std::to_string(oi) + " GEMM */");
+  em.emit("  for (int i = 0; i < " + rs + "; i++)");
+  em.emit("    for (int j = 0; j < " + bs + "; j++) {");
+  em.emit("      double s = 0.0;");
+  em.emit("      for (int k = 0; k < " + cs + "; k++)");
+  em.emit("        s += " + em.vref(op.in[0], rs + "*k+i") + " * " +
+          em.vref(op.in[1], cs + "*j+k") + ";");
+  em.emit("      " + em.vref(op.out, rs + "*j+i") + " = s;");
+  em.emit("    }");
+  em.emit("}");
+}
+void emit_gemm_bwd(Emitter& em, const stanli::Op& op) {
+  const int ra = op.idata[0], ca = op.idata[1], cb = op.idata[2];
+  const std::string rs = std::to_string(ra), cs = std::to_string(ca),
+                    bs = std::to_string(cb);
+  const bool a0 = em.arg_has_cell(op, 0), a1 = em.arg_has_cell(op, 1);
+  em.emit("{ /* GEMM bwd */");
+  if (a0) {
+    em.emit("  for (int k = 0; k < " + cs + "; k++)");
+    em.emit("    for (int i = 0; i < " + rs + "; i++) {");
+    em.emit("      double s = 0.0;");
+    em.emit("      for (int j = 0; j < " + bs + "; j++)");
+    em.emit("        s += " + em.out_adj(op.out, rs + "*j+i") + " * " +
+            em.vref(op.in[1], cs + "*j+k") + ";");
+    em.emit("      " + em.aref_adj(op.in[0], rs + "*k+i") + " += s;");
+    em.emit("    }");
+  }
+  if (a1) {
+    em.emit("  for (int k = 0; k < " + cs + "; k++)");
+    em.emit("    for (int j = 0; j < " + bs + "; j++) {");
+    em.emit("      double s = 0.0;");
+    em.emit("      for (int i = 0; i < " + rs + "; i++)");
+    em.emit("        s += " + em.vref(op.in[0], rs + "*k+i") + " * " +
+            em.out_adj(op.out, rs + "*j+i") + ";");
+    em.emit("      " + em.aref_adj(op.in[1], cs + "*j+k") + " += s;");
+    em.emit("    }");
+  }
+  em.emit("}");
+}
+
+// ----------------------------- recorder densities --------------------------
+struct DenArgs {
+  bool propto;
+  unsigned mask;
+  int64_t N;
+};
+DenArgs den_setup(const stanli::Op& op) {
+  DenArgs d;
+  d.propto = (op.variant & 0x80u) != 0;
+  d.mask = op.variant == 0 ? ((1u << op.n_in) - 1u) : (op.variant & 0x3fu);
+  d.N = 1;
+  return d;
+}
+
+void emit_log_scale_term(Emitter& em, const stanli::Op& op, int kSig,
+                         DenArgs& d, const std::string& lp) {
+  const bool include = !d.propto || ((d.mask >> kSig) & 1u);
+  if (!include) return;
+  const int s = op.in[kSig];
+  const int64_t sl = em.len(s);
+  em.emit("  { double s = 0.0;");
+  em.emit("    for (int i = 0; i < " + std::to_string(sl) +
+          "; i++) s += log(" + em.vref(s, "i") + ");");
+  em.emit("    " + lp + " -= (s * (double)" + std::to_string(d.N) + ") / " +
+          std::to_string((double)sl) + "; }");
+}
+
+void emit_density_bwd(Emitter& em, const stanli::Op& op, int oi, int nargs) {
+  em.emit("{ /* op " + std::to_string(oi) + " density bwd */");
+  const std::string dcell = em.aref_adj(op.out, "0");
+  if (dcell.empty()) {
+    em.emit("}");
+    return;
+  }
+  em.emit("  const double d = " + dcell + " + 0.0;");
+  for (int k = 0; k < nargs; ++k) {
+    if (!em.arg_needs_partial(op, k)) continue;
+    const int s = op.in[k];
+    const std::string pt = "p" + std::to_string(oi) + "_" + std::to_string(k);
+    if (em.len(s) == 1)
+      em.emit("  " + em.aref_adj(s, "0") + " += d * " + em.temp(pt) + ";");
+    else
+      em.emit("  for (int i = 0; i < " + std::to_string(em.len(s)) +
+              "; i++) " + em.aref_adj(s, "i") + " += d * " + em.temp(pt, "i") +
+              ";");
+  }
+  em.emit("}");
+}
+
+// Scalar (len-1) density partials accumulate lane-wise; zero them at the
+// start of the op's forward (scratch persists across evaluations).
+void zero_scalar_partials(Emitter& em, const stanli::Op& op, int oi,
+                          int nargs) {
+  for (int k = 0; k < nargs; ++k) {
+    if (!em.arg_needs_partial(op, k)) continue;
+    if (em.len(op.in[k]) != 1) continue;
+    em.emit("  " + em.temp("p" + std::to_string(oi) + "_" + std::to_string(k)) +
+            " = 0.0;");
+  }
+}
+
+void emit_normal_lpdf(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  d.N = std::max({em.len(op.in[0]), em.len(op.in[1]), em.len(op.in[2])});
+  const bool a0 = em.arg_needs_partial(op, 0), a1 = em.arg_needs_partial(op, 1),
+             a2 = em.arg_needs_partial(op, 2);
+  const std::string p0 = "p" + std::to_string(oi) + "_0";
+  const std::string p1 = "p" + std::to_string(oi) + "_1";
+  const std::string p2 = "p" + std::to_string(oi) + "_2";
+  em.emit("{ /* op " + std::to_string(oi) + " NORMAL_LPDF */");
+  zero_scalar_partials(em, op, oi, 3);
+  em.emit("  double acc = 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+  em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
+  em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
+          em.vref(op.in[1], "i") + ") * isig;");
+  em.emit("    acc += ys * ys;");
+  em.emit("    const double sd = isig * ys;");
+  if (a0) {
+    if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= sd;");
+    else em.emit("    " + em.temp(p0, "i") + " = -sd;");
+  }
+  if (a1) {
+    if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += sd;");
+    else em.emit("    " + em.temp(p1, "i") + " = sd;");
+  }
+  if (a2) {
+    if (em.len(op.in[2]) == 1)
+      em.emit("    " + em.temp(p2) + " += isig * (ys * ys) - isig;");
+    else
+      em.emit("    " + em.temp(p2, "i") + " = isig * (ys * ys) - isig;");
+  }
+  em.emit("  }");
+  em.emit("  double lp = -0.5 * acc;");
+  if (!d.propto)
+    em.emit("  lp += NEG_LOG_SQRT_TWO_PI * (double)" + std::to_string(d.N) +
+            ";");
+  emit_log_scale_term(em, op, 2, d, "lp");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  em.emit("}");
+}
+
+void emit_cauchy_lpdf(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  d.N = std::max({em.len(op.in[0]), em.len(op.in[1]), em.len(op.in[2])});
+  const bool a0 = em.arg_needs_partial(op, 0), a1 = em.arg_needs_partial(op, 1),
+             a2 = em.arg_needs_partial(op, 2);
+  const std::string p0 = "p" + std::to_string(oi) + "_0";
+  const std::string p1 = "p" + std::to_string(oi) + "_1";
+  const std::string p2 = "p" + std::to_string(oi) + "_2";
+  em.emit("{ /* op " + std::to_string(oi) + " CAUCHY_LPDF */");
+  zero_scalar_partials(em, op, oi, 3);
+  em.emit("  double acc = 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+  em.emit("    const double ymm = " + em.vref(op.in[0], "i") + " - " +
+          em.vref(op.in[1], "i") + ";");
+  em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
+  em.emit("    const double t = ymm * isig;");
+  em.emit("    acc += log1p(t * t);");
+  if (a0 || a1) {
+    em.emit("    const double s2 = " + em.vref(op.in[2], "i") + " * " +
+            em.vref(op.in[2], "i") + ";");
+    em.emit("    const double u2 = ymm * ymm;");
+    em.emit("    const double md = (2.0 * ymm) / (s2 + u2);");
+    if (a0) {
+      if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= md;");
+      else em.emit("    " + em.temp(p0, "i") + " = -md;");
+    }
+    if (a1) {
+      if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += md;");
+      else em.emit("    " + em.temp(p1, "i") + " = md;");
+    }
+  }
+  if (a2) {
+    em.emit("    const double s2b = " + em.vref(op.in[2], "i") + " * " +
+            em.vref(op.in[2], "i") + ";");
+    em.emit("    const double u2b = ymm * ymm;");
+    if (em.len(op.in[2]) == 1)
+      em.emit("    " + em.temp(p2) + " += ((u2b - s2b) * isig) / (s2b + u2b);");
+    else
+      em.emit("    " + em.temp(p2, "i") + " = ((u2b - s2b) * isig) / (s2b + u2b);");
+  }
+  em.emit("  }");
+  em.emit("  double lp = -acc;");
+  if (!d.propto)
+    em.emit("  lp -= (double)" + std::to_string(d.N) + " * LOG_PI;");
+  emit_log_scale_term(em, op, 2, d, "lp");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  em.emit("}");
+}
+
+void emit_student_t_lpdf(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  d.N = std::max({em.len(op.in[0]), em.len(op.in[1]), em.len(op.in[2]),
+                  em.len(op.in[3])});
+  const bool a0 = em.arg_needs_partial(op, 0), a2 = em.arg_needs_partial(op, 2),
+             a3 = em.arg_needs_partial(op, 3);
+  const int y = op.in[0], nu = op.in[1], mu = op.in[2], sg = op.in[3];
+  const std::string p0 = "p" + std::to_string(oi) + "_0";
+  const std::string p2 = "p" + std::to_string(oi) + "_2";
+  const std::string p3 = "p" + std::to_string(oi) + "_3";
+  em.emit("{ /* op " + std::to_string(oi) + " STUDENT_T_LPDF */");
+  zero_scalar_partials(em, op, oi, 4);
+  em.emit("  double acc = 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+  em.emit("    const double hn = 0.5 * " + em.vref(nu, "i") + ";");
+  em.emit("    const double z = (" + em.vref(y, "i") + " - " +
+          em.vref(mu, "i") + ") / " + em.vref(sg, "i") + ";");
+  em.emit("    const double sq = z * z;");
+  em.emit("    const double sqn = sq / " + em.vref(nu, "i") + ";");
+  em.emit("    const double l1 = log1p(sqn);");
+  em.emit("    acc += (hn + 0.5) * l1;");
+  if (a0 || a2) {
+    em.emit("    const double s2 = " + em.vref(sg, "i") + " * " +
+            em.vref(sg, "i") + ";");
+    em.emit("    const double dv = ((" + em.vref(nu, "i") + " + 1.0) * (" +
+            em.vref(y, "i") + " - " + em.vref(mu, "i") + ")) / (((1.0 + sqn) * s2) * " +
+            em.vref(nu, "i") + ");");
+    if (a0) {
+      if (em.len(y) == 1) em.emit("    " + em.temp(p0) + " -= dv;");
+      else em.emit("    " + em.temp(p0, "i") + " = -dv;");
+    }
+    if (a2) {
+      if (em.len(mu) == 1) em.emit("    " + em.temp(p2) + " += dv;");
+      else em.emit("    " + em.temp(p2, "i") + " = dv;");
+    }
+  }
+  if (a3) {
+    em.emit("    const double rep = ((" + em.vref(nu, "i") + " + 1.0) * sqn) / (1.0 + sqn) - 1.0;");
+    if (em.len(sg) == 1)
+      em.emit("    " + em.temp(p3) + " += rep / " + em.vref(sg, "i") + ";");
+    else
+      em.emit("    " + em.temp(p3, "i") + " = rep / " + em.vref(sg, "i") + ";");
+  }
+  em.emit("  }");
+  em.emit("  double lp = -acc;");
+  if (!d.propto)
+    em.emit("  lp -= LOG_SQRT_PI * (double)" + std::to_string(d.N) + ";");
+  if (!d.propto || ((d.mask >> 1) & 1u)) {
+    const int64_t nl = em.len(nu);
+    em.emit("  { double s1 = 0.0, s2 = 0.0, s3 = 0.0;");
+    em.emit("    for (int i = 0; i < " + std::to_string(nl) + "; i++) {");
+    em.emit("      const double hn = 0.5 * " + em.vref(nu, "i") + ";");
+    em.emit("      s1 += lgamma(hn + 0.5);");
+    em.emit("      s2 += lgamma(hn);");
+    em.emit("      s3 += log(" + em.vref(nu, "i") + ");");
+    em.emit("    }");
+    em.emit("    lp += ((s1 - s2) - 0.5 * s3) * (double)" +
+            std::to_string(d.N) + " / " + std::to_string((double)nl) + "; }");
+  }
+  emit_log_scale_term(em, op, 3, d, "lp");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  em.emit("}");
+}
+
+// exponential_lpdf (prim/prob/exponential_lpdf.hpp).
+void emit_exponential_lpdf(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  d.N = std::max(em.len(op.in[0]), em.len(op.in[1]));
+  const bool a0 = em.arg_needs_partial(op, 0), a1 = em.arg_needs_partial(op, 1);
+  const std::string p0 = "p" + std::to_string(oi) + "_0";
+  const std::string p1 = "p" + std::to_string(oi) + "_1";
+  em.emit("{ /* op " + std::to_string(oi) + " EXPONENTIAL_LPDF */");
+  zero_scalar_partials(em, op, oi, 2);
+  em.emit("  double acc = 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+  em.emit("    acc += " + em.vref(op.in[1], "i") + " * " +
+          em.vref(op.in[0], "i") + ";");
+  if (a0) {
+    if (em.len(op.in[0]) == 1)
+      em.emit("    " + em.temp(p0) + " += -" + em.vref(op.in[1], "i") + ";");
+    else
+      em.emit("    " + em.temp(p0, "i") + " = -" + em.vref(op.in[1], "i") + ";");
+  }
+  if (a1) {
+    if (em.len(op.in[1]) == 1)
+      em.emit("    " + em.temp(p1) + " += 1.0 / " + em.vref(op.in[1], "i") +
+              " - " + em.vref(op.in[0], "i") + ";");
+    else
+      em.emit("    " + em.temp(p1, "i") + " = 1.0 / " + em.vref(op.in[1], "i") +
+              " - " + em.vref(op.in[0], "i") + ";");
+  }
+  em.emit("  }");
+  em.emit("  double lp = -acc;");
+  if (!d.propto || ((d.mask >> 1) & 1u)) {
+    const int s = op.in[1];
+    const int64_t sl = em.len(s);
+    em.emit("  { double s = 0.0;");
+    em.emit("    for (int i = 0; i < " + std::to_string(sl) +
+            "; i++) s += log(" + em.vref(s, "i") + ");");
+    em.emit("    lp += (s * (double)" + std::to_string(d.N) + ") / " +
+            std::to_string((double)sl) + "; }");
+  }
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  em.emit("}");
+}
+
+// normal_id_glm (matrix_fns.cpp nid_glm kernel; kernel binds alpha/beta/
+// sigma var UNCONDITIONALLY => -N*log(sigma) present even under propto).
+void emit_normal_id_glm(Emitter& em, const stanli::Op& op, int oi) {
+  if (op.n_idata != 2) reject("normal_id_glm idata != 2");
+  if (em.is_internal(op.in[1]))
+    reject("normal_id_glm with region-internal X (v1 scope)");
+  const int64_t N = op.idata[0], D = op.idata[1];
+  const int y = op.in[0], x = op.in[1], al = op.in[2], be = op.in[3],
+            sg = op.in[4];
+  const bool propto = (op.variant & 0x80u) != 0;
+  const std::string yn = "y" + std::to_string(oi);
+  auto ys = [&](const std::string& idx) { return em.temp(yn, idx); };
+  const std::string qs = "q" + std::to_string(oi);
+  em.emit("{ /* op " + std::to_string(oi) + " NORMAL_ID_GLM_LPDF N=" +
+          std::to_string(N) + " D=" + std::to_string(D) + " */");
+  em.emit("  const double isig = 1.0 / " + em.sv(sg) + ";");
+  em.emit("  { double m[" + std::to_string(N) + "];");
+  em.emit("    for (int n = 0; n < " + std::to_string(N) +
+          "; n++) m[n] = 0.0;");
+  em.emit("    for (int c = 0; c < " + std::to_string(D) + "; c++) {");
+  em.emit("      const double b = " + em.vref(be, "c") + ";");
+  em.emit("      const double* col = " + em.vptr(x) + " + ((size_t)c * " +
+          std::to_string(N) + ");");
+  em.emit("      for (int n = 0; n < " + std::to_string(N) +
+          "; n++) m[n] += col[n] * b;");
+  em.emit("    }");
+  em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
+  em.emit("      " + ys("n") + " = ((" + em.vref(y, "n") + " - m[n]) - " +
+          em.sv(al) + ") * isig;");
+  em.emit("  }");
+  em.emit("  { double s = 0.0;");
+  if (N >= 32) {
+    em.emit("    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+    em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+    em.emit("      s0 += " + ys("n") + " * " + ys("n") + ";");
+    em.emit("      s1 += " + ys("n+1") + " * " + ys("n+1") + ";");
+    em.emit("      s2 += " + ys("n+2") + " * " + ys("n+2") + ";");
+    em.emit("      s3 += " + ys("n+3") + " * " + ys("n+3") + "; }");
+    em.emit("    s = ((s0 + s1) + s2) + s3;");
+    em.emit("    for (; n < " + std::to_string(N) + "; n++) s += " +
+            ys("n") + " * " + ys("n") + ";");
+  } else {
+    em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) s += " +
+            ys("n") + " * " + ys("n") + ";");
+  }
+  em.emit("    " + em.temp(qs) + " = s; }");
+  em.emit("  double lp = 0.0;");
+  if (!propto)
+    em.emit("  lp += NEG_LOG_SQRT_TWO_PI * (double)" + std::to_string(N) + ";");
+  em.emit("  lp -= (double)" + std::to_string(N) + " * log(" + em.sv(sg) + ");");
+  em.emit("  lp -= 0.5 * " + em.temp(qs) + ";");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  em.emit("}");
+}
+
+void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  const int64_t N = op.idata[0], D = op.idata[1];
+  const int y = op.in[0], x = op.in[1], al = op.in[2], be = op.in[3],
+            sg = op.in[4];
+  const bool ay = em.arg_needs_partial(op, 0), aa = em.arg_needs_partial(op, 2),
+             ab = em.arg_needs_partial(op, 3), as = em.arg_needs_partial(op, 4);
+  if (!(ay || aa || ab || as)) return;
+  const std::string yn = "y" + std::to_string(oi);
+  auto ys = [&](const std::string& idx) { return em.temp(yn, idx); };
+  const std::string qs = em.temp("q" + std::to_string(oi));
+  const std::string t = "t" + std::to_string(oi);
+  em.emit("{ /* op " + std::to_string(oi) + " NORMAL_ID_GLM bwd */");
+  em.emit("  const double d = " + em.aref_adj(op.out, "0") + " + 0.0;");
+  em.emit("  const double isig = 1.0 / " + em.sv(sg) + ";");
+  em.emit("  double " + t + "[" + std::to_string(N) + "];");
+  em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++) " + t +
+          "[n] = isig * " + ys("n") + ";");
+  if (ay) {
+    em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++)");
+    em.emit("    " + em.aref_adj(y, "n") + " += d * (-" + t + "[n]);");
+  }
+  if (aa) {
+    if (N >= 32) {
+      em.emit("  { double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+      em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+      em.emit("      s0 += " + t + "[n]; s1 += " + t + "[n+1]; s2 += " + t +
+              "[n+2]; s3 += " + t + "[n+3]; }");
+      em.emit("    " + em.aref_adj(al, "0") + " += d * (((s0 + s1) + s2) + s3);");
+      em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
+              em.aref_adj(al, "0") + " += d * " + t + "[n]; }");
+    } else {
+      em.emit("  { double s = 0.0;");
+      em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) s += " +
+              t + "[n];");
+      em.emit("    " + em.aref_adj(al, "0") + " += d * s; }");
+    }
+  }
+  if (ab) {
+    for (int c = 0; c < D; ++c) {
+      em.emit("  { const double* xc = " + em.vptr(x) + " + ((size_t)" +
+              std::to_string(c) + " * " + std::to_string(N) + ");");
+      if (N >= 32) {
+        em.emit("    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int n = 0;");
+        em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
+        em.emit("      s0 += " + t + "[n] * xc[n];");
+        em.emit("      s1 += " + t + "[n+1] * xc[n+1];");
+        em.emit("      s2 += " + t + "[n+2] * xc[n+2];");
+        em.emit("      s3 += " + t + "[n+3] * xc[n+3]; }");
+        em.emit("    " + em.aref_adj(be, std::to_string(c)) +
+                " += d * (((s0 + s1) + s2) + s3);");
+        em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
+                em.aref_adj(be, std::to_string(c)) + " += d * (" + t +
+                "[n] * xc[n]); }");
+      } else {
+        em.emit("    double acc = 0.0;");
+        em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
+        em.emit("      acc += " + t + "[n] * xc[n];");
+        em.emit("    " + em.aref_adj(be, std::to_string(c)) + " += d * acc; }");
+      }
+    }
+  }
+  if (as) {
+    em.emit("  " + em.aref_adj(sg, "0") + " += d * ((" + qs + " - (double)" +
+            std::to_string(N) + ") * isig);");
+  }
+  em.emit("}");
+}
+
+// multi_normal_cholesky_lpdf, single-y overload, m=1 (prim source; the
+// kernel binds an active L as var => L-var path). n from idata[0].
+void emit_mvn_chol(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  const int n = op.idata[0];
+  const int y = op.in[0], mu = op.in[1], L = op.in[2];
+  const bool a0 = em.arg_needs_partial(op, 0), a1 = em.arg_needs_partial(op, 1),
+             a2 = em.arg_needs_partial(op, 2);
+  const std::string P = "m" + std::to_string(oi);
+  const std::string dv = P + "_d", il = P + "_il", hf = P + "_h",
+                    sd = P + "_s";
+  const std::string ns = std::to_string(n);
+  em.emit("{ /* op " + std::to_string(oi) + " MULTI_NORMAL_CHOL_LPDF n=" + ns +
+          " */");
+  em.emit("  double lp0 = 0.0;");
+  em.emit("  for (int i = 0; i < " + ns + "; i++) " + em.temp(dv, "i") +
+          " = " + em.vref(y, "i") + " - " + em.vref(mu, "i") + ";");
+  if (a2) {
+    // inv_L by forward substitution on the columns of I (lower tri).
+    em.emit("  for (int c = 0; c < " + ns + "; c++) {");
+    em.emit("    for (int r = 0; r < c; r++) " + em.temp(il, "r + " + ns +
+            "*c") + " = 0.0;");
+    em.emit("    for (int r = c; r < " + ns + "; r++) {");
+    em.emit("      double s = (r == c) ? 1.0 : 0.0;");
+    em.emit("      for (int k = c; k < r; k++) s -= " +
+            em.vref(L, ns + "*k+r") + " * " + em.temp(il, "k + " + ns +
+            "*c") + ";");
+    em.emit("      " + em.temp(il, "r + " + ns + "*c") + " = s / " +
+            em.vref(L, ns + "*r+r") + ";");
+    em.emit("    }");
+    em.emit("  }");
+    // half = invL * d: half[j] = sum_{k<=j} invL(j,k) * d[k]
+    em.emit("  for (int j = 0; j < " + ns + "; j++) {");
+    em.emit("    double s = 0.0;");
+    em.emit("    for (int k = 0; k <= j; k++) s += " +
+            em.temp(il, "j + " + ns + "*k") + " * " + em.temp(dv, "k") + ";");
+    em.emit("    " + em.temp(hf, "j") + " = s;");
+    em.emit("  }");
+    // scaled_diff = invL^T * half: sd[i] = sum_{j>=i} invL(j,i) * half[j]
+    em.emit("  for (int i = 0; i < " + ns + "; i++) {");
+    em.emit("    double s = 0.0;");
+    em.emit("    for (int j = i; j < " + ns + "; j++) s += " +
+            em.temp(il, "j + " + ns + "*i") + " * " + em.temp(hf, "j") + ";");
+    em.emit("    " + em.temp(sd, "i") + " = s;");
+    em.emit("  }");
+    em.emit("  { double s = 0.0;");
+    em.emit("    for (int i = 0; i < " + ns + "; i++) s += log(" +
+            em.temp(il, "i + " + ns + "*i") + ");");
+    em.emit("    lp0 += s; }");
+  } else {
+    // L data: half by forward substitution, scaled_diff by back
+    // substitution; log-diag term only under !propto.
+    em.emit("  for (int j = 0; j < " + ns + "; j++) {");
+    em.emit("    double s = " + em.temp(dv, "j") + ";");
+    em.emit("    for (int k = 0; k < j; k++) s -= " +
+            em.vref(L, "j + " + ns + "*k") + " * " + em.temp(hf, "k") + ";");
+    em.emit("    " + em.temp(hf, "j") + " = s / " + em.vref(L, ns + "*j+j") + ";");
+    em.emit("  }");
+    em.emit("  for (int i = " + ns + " - 1; i >= 0; i--) {");
+    em.emit("    double s = " + em.temp(hf, "i") + ";");
+    em.emit("    for (int j = i + 1; j < " + ns + "; j++) s -= " +
+            em.vref(L, "j + " + ns + "*i") + " * " + em.temp(sd, "j") + ";");
+    em.emit("    " + em.temp(sd, "i") + " = s / " + em.vref(L, ns + "*i+i") + ";");
+    em.emit("  }");
+    if (!d.propto) {
+      em.emit("  { double s = 0.0;");
+      em.emit("    for (int i = 0; i < " + ns + "; i++) s += log(" +
+              em.vref(L, ns + "*i+i") + ");");
+      em.emit("    lp0 -= s; }");
+    }
+  }
+  em.emit("  { double s = 0.0;");
+  em.emit("    for (int i = 0; i < " + ns + "; i++) s += " + em.temp(hf, "i") +
+          " * " + em.temp(hf, "i") + ";");
+  em.emit("    lp0 -= 0.5 * s; }");
+  em.emit("  double lp = lp0;");
+  if (!d.propto)
+    em.emit("  lp += NEG_LOG_SQRT_TWO_PI * (double)" + ns + ";");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  if (a0)
+    em.emit("  for (int i = 0; i < " + ns + "; i++) " +
+            em.temp(P + "_p0", "i") + " = -" + em.temp(sd, "i") + ";");
+  if (a1)
+    em.emit("  for (int i = 0; i < " + ns + "; i++) " +
+            em.temp(P + "_p1", "i") + " = " + em.temp(sd, "i") + ";");
+  if (a2) {
+    em.emit("  for (int i = 0; i < " + ns + "; i++)");
+    em.emit("    for (int j = 0; j < " + ns + "; j++)");
+    em.emit("      " + em.temp(P + "_p2", "i + " + ns + "*j") + " = " +
+            em.temp(sd, "i") + " * " + em.temp(hf, "j") + " - " +
+            em.temp(il, "j + " + ns + "*i") + ";");
+  }
+  em.emit("}");
+}
+
+void emit_mvn_chol_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  const int n = op.idata[0];
+  const std::string P = "m" + std::to_string(oi);
+  em.emit("{ /* op " + std::to_string(oi) + " MVN_CHOL bwd */");
+  em.emit("  const double d = " + em.aref_adj(op.out, "0") + " + 0.0;");
+  if (em.arg_needs_partial(op, 0))
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) " +
+            em.aref_adj(op.in[0], "i") + " += d * " + em.temp(P + "_p0", "i") +
+            ";");
+  if (em.arg_needs_partial(op, 1))
+    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) " +
+            em.aref_adj(op.in[1], "i") + " += d * " + em.temp(P + "_p1", "i") +
+            ";");
+  if (em.arg_needs_partial(op, 2))
+    em.emit("  for (int k = 0; k < " + std::to_string(n * n) + "; k++) " +
+            em.aref_adj(op.in[2], "k") + " += d * " + em.temp(P + "_p2", "k") +
+            ";");
+  em.emit("}");
+}
+
+// lkj_corr_cholesky_lpdf (prim source; the kernel binds L as var always,
+// eta data): lp = [!propto: do_lkj_constant(eta,K)]
+//   + sum_{i=1..K-1} ((K-1-i) + (2eta-2)) * log(L[i,i]);
+// diag-only partials (through the log vari chain).
+void emit_lkj_chol(Emitter& em, const stanli::Op& op, int oi) {
+  DenArgs d = den_setup(op);
+  const int K = op.idata[0];
+  const int L = op.in[0], eta = op.in[1];
+  const bool aL = em.arg_needs_partial(op, 0);
+  const std::string P = "k" + std::to_string(oi);
+  const std::string Ks = std::to_string(K), Km1s = std::to_string(K - 1);
+  em.emit("{ /* op " + std::to_string(oi) + " LKJ_CORR_CHOL_LPDF K=" + Ks +
+          " */");
+  em.emit("  double lp = 0.0;");
+  if (!d.propto) {
+    em.emit("  { const double eta = " + em.sv(eta) + ";");
+    em.emit("    const int Km1 = " + Km1s + ";");
+    em.emit("    double c = 0.0;");
+    em.emit("    if (eta == 1.0) {");
+    em.emit("      double ds = 0.0;");
+    em.emit("      for (int k = 1; k <= Km1 / 2; k++) ds += lgamma(2.0 * (double)k);");
+    em.emit("      c = -ds;");
+    em.emit("      if ((" + Ks + " % 2) == 1)");
+    em.emit("        c -= 0.25 * ((double)" + Ks + " * " + Ks +
+            " - 1.0) * LOG_PI");
+    em.emit("             - 0.25 * ((double)" + Km1s + " * " + Km1s +
+            ") * LOG_TWO");
+    em.emit("             - (double)Km1 * lgamma(0.5 * ((double)" + Ks +
+            " + 1.0));");
+    em.emit("      else");
+    em.emit("        c -= 0.25 * ((double)" + Ks + " * " + Ks + " - 2.0 * " +
+            Ks + ") * LOG_PI");
+    em.emit("             + 0.25 * (3.0 * (double)" + Ks + " * " + Ks +
+            " - 4.0 * " + Ks + ") * LOG_TWO");
+    em.emit("             + (double)" + Ks + " * lgamma(0.5 * (double)" + Ks +
+            ")");
+    em.emit("             - (double)Km1 * lgamma((double)" + Ks + ");");
+    em.emit("    } else {");
+    em.emit("      c = (double)Km1 * lgamma(eta + 0.5 * (double)Km1);");
+    em.emit("      for (int k = 1; k <= Km1; k++)");
+    em.emit("        c -= 0.5 * (double)k * LOG_PI + lgamma(eta + 0.5 * (double)(Km1 - k));");
+    em.emit("    }");
+    em.emit("    lp += c; }");
+  }
+  em.emit("  { double acc = 0.0;");
+  for (int i = 1; i < K; ++i)
+    em.emit("  acc += ((double)(" + std::to_string(K - 1 - i) +
+            ") + (2.0 * " + em.sv(eta) + " - 2.0)) * log(" +
+            em.vref(L, std::to_string((int64_t)K * i + i)) + ");");
+  em.emit("  lp += acc; }");
+  em.emit("  " + em.vref(op.out, "0") + " = lp;");
+  if (aL)
+    for (int i = 1; i < K; ++i)
+      em.emit("  " + em.temp(P + "_p", std::to_string(i)) +
+              " = ((double)(" + std::to_string(K - 1 - i) + ") + (2.0 * " +
+              em.sv(eta) + " - 2.0)) / " +
+              em.vref(L, std::to_string((int64_t)K * i + i)) + ";");
+  em.emit("}");
+}
+
+void emit_lkj_chol_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  if (!em.arg_needs_partial(op, 0)) return;
+  const int K = op.idata[0];
+  const std::string P = "k" + std::to_string(oi);
+  em.emit("{ /* LKJ_CHOL bwd */");
+  em.emit("  const double d = " + em.aref_adj(op.out, "0") + " + 0.0;");
+  for (int i = 1; i < K; ++i)
+    em.emit("  " + em.aref_adj(op.in[0], std::to_string((int64_t)K * i + i)) +
+            " += d * " + em.temp(P + "_p", std::to_string(i)) + ";");
+  em.emit("}");
+}
+
+// OP_CONSTRAIN_CHOL_CORR, K == 2 (prim cholesky_corr_constrain +
+// corr_constrain, RAW transcription). z = tanh(y); lp += log1m(z^2);
+// out = [1, z, 0, sqrt(1-z^2)] col-major per batch element. The pullback
+// mirrors the tanh/square/log1m vari chain.
+void emit_constrain_chol_corr(Emitter& em, const stanli::Op& op, int oi) {
+  const int nb = op.idata[0];
+  const int x = op.in[0];
+  em.emit("{ /* op " + std::to_string(oi) + " CONSTRAIN_CHOL_CORR K=2 */");
+  em.emit("  double lp = 0.0;");
+  em.emit("  for (int b = 0; b < " + std::to_string(nb) + "; b++) {");
+  em.emit("    const double yb = " + em.vref(x, "b") + ";");
+  em.emit("    const double z = tanh(yb);");
+  em.emit("    const double omz = 1.0 - z * z;");
+  em.emit("    " + em.vref(op.out, "4*b+0") + " = 1.0;");
+  em.emit("    " + em.vref(op.out, "4*b+1") + " = z;");
+  em.emit("    " + em.vref(op.out, "4*b+2") + " = 0.0;");
+  em.emit("    " + em.vref(op.out, "4*b+3") + " = sqrt(omz);");
+  em.emit("    lp += log1p(-(z * z));  /* log1m */");
+  em.emit("  }");
+  em.emit("  " + em.vref(op.out2, "0") + " = lp;");
+  em.emit("}");
+}
+
+void emit_constrain_chol_corr_bwd(Emitter& em, const stanli::Op& op, int oi) {
+  (void)oi;
+  const int nb = op.idata[0];
+  const int x = op.in[0];
+  const std::string ax = em.aref_adj(x, "b");
+  em.emit("{ /* CONSTRAIN_CHOL_CORR bwd */");
+  if (!ax.empty()) {
+    em.emit("  const double j2 = " + em.aref_adj(op.out2, "0") + " + 0.0;");
+    em.emit("  for (int b = 0; b < " + std::to_string(nb) + "; b++) {");
+    em.emit("    const double yb = " + em.vref(x, "b") + ";");
+    em.emit("    const double z = tanh(yb);");
+    em.emit("    const double omz = 1.0 - z * z;  // tanh'(y)");
+    em.emit("    const double s = sqrt(omz);");
+    em.emit("    const double d1 = " + em.out_adj(op.out, "4*b+1") + ";");
+    em.emit("    const double d3 = " + em.out_adj(op.out, "4*b+3") + ";");
+    em.emit("    const double dlp = ((-2.0 * z) / (1.0 - z * z)) * (1.0 - z * z);");
+    em.emit("    " + ax + " += d1 * omz + d3 * ((-z * omz) / s) + j2 * dlp;");
+    em.emit("  }");
+  }
+  em.emit("}");
+}
+
+// bernoulli_logit_lpmf, theta-vector path (densities_lpmf.cpp
+// bernoulli_logit_vector_fwd; prim source): ntheta = sign*theta, sign from
+// idata; cutoff 20; value select; per-element partials; 4-lane sum.
+void emit_bernoulli_logit(Emitter& em, const stanli::Op& op, int oi,
+                          const std::string& id) {
+  const int64_t n = op.n_idata;
+  const int th = op.in[0];
+  const bool at = em.arg_needs_partial(op, 0);
+  const std::string P = "b" + std::to_string(oi);
+  em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LOGIT_LPMF n=" +
+          std::to_string(n) + " */");
+  em.emit("  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int i = 0;");
+  em.emit("  for (; i + 3 < " + std::to_string(n) + "; i += 4) {");
+  for (int lane = 0; lane < 4; ++lane) {
+    const std::string li = "i+" + std::to_string(lane);
+    const std::string sg = "g" + std::to_string(lane);
+    em.emit("    { const double " + sg + " = (double)(" + id + "[" + li +
+            "] ? 1 : -1);");
+    em.emit("      const double nt = " + sg + " * " + em.vref(th, li) + ";");
+    em.emit("      const double e = exp(-nt);");
+    em.emit("      s" + std::to_string(lane) +
+            " += (nt > 20.0) ? -e : ((nt < -20.0) ? nt : -log1p(e));");
+    if (at)
+      em.emit("      " + em.temp(P + "_p", li) +
+              " = (nt > 20.0) ? -e : ((nt >= -20.0) ? " + sg +
+              " * e / (e + 1.0) : " + sg + ");");
+    em.emit("    }");
+  }
+  em.emit("  }");
+  em.emit("  { double s = ((s0 + s1) + s2) + s3;");
+  em.emit("    for (; i < " + std::to_string(n) + "; i++) {");
+  em.emit("      const double g = (double)(" + id + "[i] ? 1 : -1);");
+  em.emit("      const double nt = g * " + em.vref(th, "i") + ";");
+  em.emit("      const double e = exp(-nt);");
+  em.emit("      s += (nt > 20.0) ? -e : ((nt < -20.0) ? nt : -log1p(e));");
+  if (at)
+    em.emit("      " + em.temp(P + "_p", "i") +
+            " = (nt > 20.0) ? -e : ((nt >= -20.0) ? g * e / (e + 1.0) : g);");
+  em.emit("    }");
+  em.emit("    " + em.vref(op.out, "0") + " = s; }");
+  em.emit("}");
+}
+
+void emit_bernoulli_logit_bwd(Emitter& em, const stanli::Op& op, int oi,
+                              const std::string& id) {
+  (void)id;
+  (void)oi;
+  if (!em.arg_needs_partial(op, 0)) return;
+  const int64_t n = op.n_idata;
+  const std::string P = "b" + std::to_string(oi);
+  em.emit("{ /* BERNOULLI_LOGIT bwd */");
+  em.emit("  const double d = " + em.aref_adj(op.out, "0") + " + 0.0;");
+  em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++) " +
+          em.aref_adj(op.in[0], "i") + " += d * " + em.temp(P + "_p", "i") +
+          ";");
+  em.emit("}");
+}
+
+// ---------------------------------------------------------------------------
+// Per-op scratch temporaries.
+// ---------------------------------------------------------------------------
+void register_temps(const stanli::Graph& g, const stanli::Op& op, int oi,
+                    const Emitter& em, RegionPlan& p, int64_t& off) {
+  using namespace stanli;
+  auto add = [&](const std::string& nm, int64_t len) {
+    p.temp_off[nm] = off;
+    p.temp_len[nm] = len;
+    off += len;
+  };
+  switch (op.opcode) {
+    case OP_CONSTRAIN_LOWER:
+      add("e" + std::to_string(oi), g.slots[op.in[0]].len);
+      break;
+    case OP_NORMAL_LPDF:
+    case OP_CAUCHY_LPDF:
+      for (int k = 0; k < 3; ++k)
+        if (em.arg_needs_partial(op, k))
+          add("p" + std::to_string(oi) + "_" + std::to_string(k),
+              g.slots[op.in[k]].len);
+      break;
+    case OP_STUDENT_T_LPDF:
+      for (int k = 0; k < 4; ++k)
+        if (k != 1 && em.arg_needs_partial(op, k))
+          add("p" + std::to_string(oi) + "_" + std::to_string(k),
+              g.slots[op.in[k]].len);
+      break;
+    case OP_EXPONENTIAL_LPDF:
+      for (int k = 0; k < 2; ++k)
+        if (em.arg_needs_partial(op, k))
+          add("p" + std::to_string(oi) + "_" + std::to_string(k),
+              g.slots[op.in[k]].len);
+      break;
+    case OP_NORMAL_ID_GLM_LPDF:
+      add("y" + std::to_string(oi), op.idata[0]);
+      add("q" + std::to_string(oi), 1);
+      break;
+    case OP_MULTI_NORMAL_CHOL_LPDF: {
+      const int n = op.idata[0];
+      const std::string P = "m" + std::to_string(oi);
+      add(P + "_d", n);
+      add(P + "_h", n);
+      add(P + "_s", n);
+      if (em.arg_needs_partial(op, 0)) add(P + "_p0", n);
+      if (em.arg_needs_partial(op, 1)) add(P + "_p1", n);
+      if (em.arg_needs_partial(op, 2)) {
+        add(P + "_il", n * n);
+        add(P + "_p2", n * n);
+      }
+      break;
+    }
+    case OP_LKJ_CORR_CHOL_LPDF:
+      if (em.arg_needs_partial(op, 0))
+        add("k" + std::to_string(oi) + "_p", op.idata[0]);
+      break;
+    case OP_BERNOULLI_LOGIT_LPMF:
+      if (em.arg_needs_partial(op, 0))
+        add("b" + std::to_string(oi) + "_p", op.n_idata);
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-region emission.
+// ---------------------------------------------------------------------------
+std::string emit_region_c(const stanli::Graph& g, const Layout& L,
+                          RegionPlan& p, const std::set<int>& fill_slots,
+                          const std::vector<std::string>& idata_names,
+                          const std::map<std::string, std::vector<int>>& idatas) {
+  Emitter em{g, L, p, fill_slots, ""};
+  const std::string fname = "fortk_r_" + p.key;
+  std::string out;
+  out += "/* fortk T1-region emitted — ops [" + std::to_string(p.op_begin) +
+         "," + std::to_string(p.op_end) + ") key=" + p.key + " */\n";
+  out += "#include <math.h>\n#include <string.h>\n\n";
+  out += "static const double NEG_LOG_SQRT_TWO_PI = -0.918938533204672741780329736406;\n";
+  out += "static const double LOG_PI = 1.14472988584940017414342735135;\n";
+  out += "static const double LOG_SQRT_PI = 0.572364942924700087071713675675;\n";
+  out += "static const double LOG_TWO = 0.693147180559945309417232121458;\n\n";
+  for (const auto& [nm, arr] : idatas) {
+    out += "static const int " + nm + "[" + std::to_string(arr.size()) + "] = {";
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i % 24 == 0) out += "\n ";
+      out += std::to_string(arr[i]) + ",";
+    }
+    out += "\n};\n";
+  }
+  out += "\n";
+
+  // ---- forward ----
+  em.fwd_mode = true;
+  for (int s : p.snap)
+    em.emit("memcpy(S + " + std::to_string(p.snap_off[s]) + ", arena + " +
+            std::to_string(L.off[s]) + ", sizeof(double) * " +
+            std::to_string(g.slots[s].len) + ");");
+  for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+    const stanli::Op& op = g.ops[oi];
+    using namespace stanli;
+    switch (op.opcode) {
+      case OP_CONSTRAIN_LOWER: emit_constrain_lower(em, op, oi); break;
+      case OP_CONSTRAIN_CHOL_CORR: emit_constrain_chol_corr(em, op, oi); break;
+      case OP_FMA: emit_fma(em, op); break;
+      case OP_ADD: emit_binop(em, op, oi, 0); break;
+      case OP_SUB: emit_binop(em, op, oi, 1); break;
+      case OP_MUL: emit_binop(em, op, oi, 2); break;
+      case OP_ADD_N: emit_add_n(em, op, oi); break;
+      case OP_SLICE: emit_slice(em, op, oi); break;
+      case OP_INDEX: emit_index(em, op, oi); break;
+      case OP_GATHER: emit_gather(em, op, oi, idata_names[oi]); break;
+      case OP_DIAG_MATRIX: emit_diag_matrix(em, op, oi); break;
+      case OP_GEMM: emit_gemm(em, op, oi); break;
+      case OP_NORMAL_LPDF: emit_normal_lpdf(em, op, oi); break;
+      case OP_CAUCHY_LPDF: emit_cauchy_lpdf(em, op, oi); break;
+      case OP_STUDENT_T_LPDF: emit_student_t_lpdf(em, op, oi); break;
+      case OP_EXPONENTIAL_LPDF: emit_exponential_lpdf(em, op, oi); break;
+      case OP_NORMAL_ID_GLM_LPDF: emit_normal_id_glm(em, op, oi); break;
+      case OP_MULTI_NORMAL_CHOL_LPDF: emit_mvn_chol(em, op, oi); break;
+      case OP_LKJ_CORR_CHOL_LPDF: emit_lkj_chol(em, op, oi); break;
+      case OP_BERNOULLI_LOGIT_LPMF:
+        emit_bernoulli_logit(em, op, oi, idata_names[oi]);
+        break;
+      default: reject("emit fwd unreachable");
+    }
+  }
+  // Spill temps (partials + bwd-referenced values) to scratch.
+  for (const auto& [nm, tlen] : p.temp_off) {
+    const int64_t toff = tlen;
+    (void)toff;
+    const int64_t l = p.temp_len.at(nm);
+    if (l <= 1)
+      em.emit("S[" + std::to_string(tlen) + "] = t" + std::to_string(tlen) +
+              "[0];");
+    else
+      em.emit("memcpy(S + " + std::to_string(tlen) + ", t" +
+              std::to_string(tlen) + ", sizeof(double) * " +
+              std::to_string(l) + ");");
+  }
+  // Debug: spill internal values to the arena so the slot-diff dump can
+  // see them (pure stores, semantics unchanged).
+  if (std::getenv("FORTK_DEBUG_SPILL")) {
+    for (int sl : p.internal) {
+      const int64_t l = g.slots[sl].len;
+      if (l == 1)
+        em.emit("arena[" + std::to_string(L.off[sl]) + "] = v" +
+                std::to_string(p.val_off[sl]) + ";");
+      else
+        em.emit("memcpy(arena + " + std::to_string(L.off[sl]) + ", v" +
+                std::to_string(p.val_off[sl]) + ", sizeof(double) * " +
+                std::to_string(l) + ");");
+    }
+  }
+  // Spill the backward-referenced internal values to scratch.
+  for (int s : p.bwd_val_snap) {
+    const int64_t so = p.ivsnap_off[s];
+    if (g.slots[s].len == 1)
+      em.emit("S[" + std::to_string(so) + "] = v" +
+              std::to_string(p.val_off[s]) + ";");
+    else
+      em.emit("memcpy(S + " + std::to_string(so) + ", v" +
+              std::to_string(p.val_off[s]) + ", sizeof(double) * " +
+              std::to_string(g.slots[s].len) + ");");
+  }
+  std::string fwd_decls;
+  for (int s : p.internal) {
+    const int64_t l = g.slots[s].len;
+    fwd_decls += "  double v" + std::to_string(p.val_off[s]) +
+                 (l > 1 ? ("[" + std::to_string(l) + "]") : "") + ";\n";
+  }
+  for (const auto& [nm, toff] : p.temp_off) {
+    const int64_t l = p.temp_len.at(nm);
+    fwd_decls += "  double t" + std::to_string(p.temp_off.at(nm)) + "[" +
+                 std::to_string(l < 1 ? 1 : l) + "];\n";
+    (void)toff;
+  }
+  const std::string fwd_body = em.body;
+  em.body.clear();
+
+  // ---- backward ----
+  em.fwd_mode = false;
+  for (int oi = p.op_end; oi-- > p.op_begin;) {
+    const stanli::Op& op = g.ops[oi];
+    using namespace stanli;
+    switch (op.opcode) {
+      case OP_CONSTRAIN_LOWER: emit_constrain_lower_bwd(em, op, oi); break;
+      case OP_CONSTRAIN_CHOL_CORR: emit_constrain_chol_corr_bwd(em, op, oi); break;
+      case OP_FMA: emit_fma_bwd(em, op); break;
+      case OP_ADD: emit_binop_bwd(em, op, 0); break;
+      case OP_SUB: emit_binop_bwd(em, op, 1); break;
+      case OP_MUL: emit_binop_bwd(em, op, 2); break;
+      case OP_ADD_N: emit_add_n_bwd(em, op); break;
+      case OP_SLICE: emit_slice_bwd(em, op); break;
+      case OP_INDEX: emit_index_bwd(em, op); break;
+      case OP_GATHER: emit_gather_bwd(em, op, idata_names[oi]); break;
+      case OP_DIAG_MATRIX: emit_diag_matrix_bwd(em, op); break;
+      case OP_GEMM: emit_gemm_bwd(em, op); break;
+      case OP_NORMAL_LPDF:
+      case OP_CAUCHY_LPDF: emit_density_bwd(em, op, oi, 3); break;
+      case OP_STUDENT_T_LPDF: emit_density_bwd(em, op, oi, 4); break;
+      case OP_EXPONENTIAL_LPDF: emit_density_bwd(em, op, oi, 2); break;
+      case OP_NORMAL_ID_GLM_LPDF: emit_normal_id_glm_bwd(em, op, oi); break;
+      case OP_MULTI_NORMAL_CHOL_LPDF: emit_mvn_chol_bwd(em, op, oi); break;
+      case OP_LKJ_CORR_CHOL_LPDF: emit_lkj_chol_bwd(em, op, oi); break;
+      case OP_BERNOULLI_LOGIT_LPMF:
+        emit_bernoulli_logit_bwd(em, op, oi, idata_names[oi]);
+        break;
+      default: reject("emit bwd unreachable");
+    }
+  }
+  const std::string bwd_body = em.body;
+
+  out += "void " + fname + "_fwd(double* restrict arena, double* restrict S) {\n";
+  out += fwd_decls;
+  out += fwd_body + "}\n\n";
+  out += "void " + fname + "_bwd(double* restrict arena, double* restrict adj, double* restrict S) {\n";
+  if (p.iadj_len > 0)
+    out += "  double la[" + std::to_string(p.iadj_len) +
+           "]; memset(la, 0, sizeof(double) * " + std::to_string(p.iadj_len) +
+           ");\n";
+  out += bwd_body + "}\n";
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Content hash for the emit cache.
+// ---------------------------------------------------------------------------
+constexpr uint64_t fnv(uint64_t h, const void* data, size_t n) {
+  const unsigned char* p = (const unsigned char*)data;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+uint64_t hash_u64(uint64_t h, uint64_t v) { return fnv(h, &v, sizeof v); }
+
+std::string region_key(const stanli::Graph& g, const RegionPlan& p,
+                       const Layout& L, const std::string& version,
+                       const std::string& flags) {
+  uint64_t h = 1469598103934665603ull;
+  h = fnv(h, version.c_str(), version.size());
+  h = fnv(h, flags.c_str(), flags.size());
+  h = hash_u64(h, p.op_end - p.op_begin);
+  for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+    const stanli::Op& op = g.ops[oi];
+    h = hash_u64(h, op.opcode);
+    h = hash_u64(h, op.variant);
+    h = hash_u64(h, op.n_in);
+    for (int k = 0; k < op.n_in; ++k) {
+      h = hash_u64(h, g.slots[op.in[k]].len);
+      h = hash_u64(h, g.slots[op.in[k]].is_param ? 1 : 0);
+    }
+    h = hash_u64(h, g.slots[op.out].len);
+    h = hash_u64(h, op.out2 >= 0 ? g.slots[op.out2].len : -1LL);
+    h = hash_u64(h, op.n_idata);
+    if (op.n_idata > 0) h = fnv(h, op.idata, sizeof(int) * op.n_idata);
+  }
+  h = hash_u64(h, p.live_in.size());
+  for (int s : p.live_in) {
+    h = hash_u64(h, L.off[s]);
+    h = hash_u64(h, L.adj_off[s]);
+    h = hash_u64(h, g.slots[s].len);
+    h = hash_u64(h, std::find(p.snap.begin(), p.snap.end(), s) != p.snap.end()
+                       ? 1
+                       : 0);
+  }
+  h = hash_u64(h, p.live_out.size());
+  for (int s : p.live_out) {
+    h = hash_u64(h, L.off[s]);
+    h = hash_u64(h, L.adj_off[s]);
+    h = hash_u64(h, g.slots[s].len);
+  }
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
+  return buf;
+}
+
+double compile_so(const std::string& cc, const std::string& cfile,
+                  const std::string& so) {
+  std::string cmd = cc + " -std=c99 -O2 -march=native -ffp-contract=off " +
+                    "-fPIC -shared '" + cfile + "' -lm -o '" + so + "' 2>&1";
+  const double t0 = now_s();
+  FILE* fp = ::popen(cmd.c_str(), "r");
+  if (!fp) reject("popen(clang)");
+  std::string outp;
+  char buf[4096];
+  size_t n;
+  while ((n = ::fread(buf, 1, sizeof buf, fp)) > 0) outp.append(buf, n);
+  const int rc = ::pclose(fp);
+  const double dt = now_s() - t0;
+  if (rc != 0) {
+    std::fprintf(stderr, "%s", outp.c_str());
+    reject("clang failed rc=" + std::to_string(rc));
+  }
+  return dt;
+}
+
+std::string run_stanc(const std::string& stan) {
+  const char* env = std::getenv("FORTK_STANC");
+  std::string stanc = env ? env : "deps/stanc3/stanc";
+  std::string cmd = stanc + " --O1 --debug-optimized-mir '" + stan + "'";
+  FILE* fp = ::popen(cmd.c_str(), "r");
+  if (!fp) reject("popen(stanc)");
+  std::string out;
+  char buf[65536];
+  size_t n;
+  while ((n = ::fread(buf, 1, sizeof buf, fp)) > 0) out.append(buf, n);
+  if (::pclose(fp) != 0 || out.empty()) reject("stanc failed");
+  return out;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Driver.
+// ---------------------------------------------------------------------------
+int main(int argc, char** argv) {
+  if (argc < 4) {
+    std::fprintf(stderr,
+                 "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
+                 "[--name N] [--no-bench] [--no-verify] [--sample W S] "
+                 "[--profile] [--inspect] [--skip-cache]\n");
+    return 2;
+  }
+  const std::string input = argv[1];
+  const std::string data_json = argv[2];
+  const std::string outdir = argv[3];
+  std::string name;
+  bool do_bench = true, do_verify = true, inspect = false, profile = false,
+       skip_cache = false;
+  int sample_w = 0, sample_s = 0;
+  for (int i = 4; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--name" && i + 1 < argc) name = argv[++i];
+    else if (a == "--no-bench") do_bench = false;
+    else if (a == "--no-verify") do_verify = false;
+    else if (a == "--inspect") inspect = true;
+    else if (a == "--profile") profile = true;
+    else if (a == "--skip-cache") skip_cache = true;
+    else if (a == "--sample" && i + 2 < argc) {
+      sample_w = std::atoi(argv[++i]);
+      sample_s = std::atoi(argv[++i]);
+    } else reject("unknown arg " + a);
+  }
+  if (name.empty()) {
+    size_t q = input.find_last_of('/');
+    name = q == std::string::npos ? input : input.substr(q + 1);
+    q = name.find('.');
+    if (q != std::string::npos) name = name.substr(0, q);
+  }
+  stanli::register_fortk_region_kernel();
+
+  const std::string emitter_version = "fortk-t1r-v1";
+
+  double t0 = now_s();
+  std::string tmir;
+  if (input.size() > 5 && input.substr(input.size() - 5) == ".sexp")
+    tmir = slurp(input.c_str());
+  else
+    tmir = run_stanc(input);
+  const double t_stanc = now_s() - t0;
+
+  t0 = now_s();
+  stanli::DataMap data = stanli::DataMap::from_json(slurp(data_json.c_str()));
+  stanli::CompiledModel cm = stanli::compile_model(tmir, data);
+  const double t_lower = now_s() - t0;
+
+  const stanli::Graph& g = cm.graph;
+  std::set<int> fill_slots;
+  for (const auto& f : cm.fills) fill_slots.insert(f.first);
+
+  // ---- carve + rewrite (op list) ----
+  t0 = now_s();
+  std::vector<RegionPlan> plans = carve(g, fill_slots);
+  if (plans.empty()) reject("no carveable region (all ops unsupported?)");
+
+  std::vector<stanli::Op> rewritten;
+  std::vector<int> region_at;  // region idx -> rewritten op index
+  {
+    size_t pi = 0;
+    for (int i = 0; i < (int)g.ops.size(); ++i) {
+      if (pi < plans.size() && plans[pi].op_begin == i) {
+        region_at.push_back((int)rewritten.size());
+        rewritten.push_back(stanli::Op{});  // the region op
+        for (size_t k = 2; k < plans[pi].live_out.size(); ++k)
+          rewritten.push_back(stanli::Op{});  // markers
+        i = plans[pi].op_end - 1;
+        ++pi;
+      } else {
+        rewritten.push_back(g.ops[i]);
+      }
+    }
+  }
+  stanli::Graph g2;
+  g2.slots = g.slots;
+  g2.result_slot = g.result_slot;
+  g2.ops = rewritten;
+  for (size_t r = 0; r < plans.size(); ++r) {
+    const auto& p = plans[r];
+    g2.ops[region_at[r]].opcode = stanli::OP_FORTK_REGION;
+    g2.ops[region_at[r]].out = p.live_out[0];
+    g2.ops[region_at[r]].out2 =
+        p.live_out.size() > 1 ? p.live_out[1] : -1;
+    for (size_t k = 2; k < p.live_out.size(); ++k) {
+      stanli::Op& mop = g2.ops[region_at[r] + k - 1];
+      mop.opcode = stanli::OP_FORTK_REGION;
+      mop.out = p.live_out[k];
+    }
+  }
+
+  Layout L;
+  L.build(g2);
+  const double t_carve = now_s() - t0;
+
+  if (inspect) {
+    std::printf("CARVE regions=%zu ops=%zu->%zu\n", plans.size(), g.ops.size(),
+                g2.ops.size());
+    for (size_t r = 0; r < plans.size(); ++r) {
+      const auto& p = plans[r];
+      std::printf("  region %zu: ops[%d,%d) live_in=[", r, p.op_begin,
+                  p.op_end);
+      for (size_t k = 0; k < p.live_in.size(); ++k)
+        std::printf("%s%d", k ? "," : "", p.live_in[k]);
+      std::printf("] live_out=[");
+      for (size_t k = 0; k < p.live_out.size(); ++k)
+        std::printf("%s%d", k ? "," : "", p.live_out[k]);
+      std::printf("] internal=%zu snap=%zu\n", p.internal.size(), p.snap.size());
+    }
+  }
+
+  // ---- per-region scratch layout, emission, compile/cache, artifacts ----
+  const char* cce = std::getenv("FORTK_CC");
+  const std::string cc = cce ? cce : "clang";
+  const char* cache_env = std::getenv("FORTK_REGION_CACHE");
+  const std::string cachedir = cache_env ? cache_env : outdir + "/cache";
+  ::mkdir(outdir.c_str(), 0755);
+  if (!skip_cache) ::mkdir(cachedir.c_str(), 0755);
+
+  double t_clang = 0, t_dlopen = 0;
+  int misses = 0, hits = 0;
+  std::vector<std::shared_ptr<RegionArtifact>> artifacts;
+  const double t_regions_start = now_s();
+
+  for (size_t r = 0; r < plans.size(); ++r) {
+    RegionPlan& p = plans[r];
+    p.key = region_key(g, p, L, emitter_version,
+                       cc + "|O2|march=native|ffp-contract=off");
+    // Internal slot locals are named by their (unique) arena offset; the
+    // scratch window holds [boundary-input snapshots][bwd value spills]
+    // [per-op temps]. Internal adjoints are a bwd-local array, indexed
+    // from 0.
+    for (int s : p.internal) p.val_off[s] = L.off[s];
+    int64_t off = 0;
+    for (int s : p.snap) {
+      p.snap_off[s] = off;
+      off += g.slots[s].len;
+    }
+    // Slots whose VALUES the backward references (per bwd rule): MUL/FMA
+    // other-operand, GEMM A/B, nid_glm sigma, CHOL_CORR raw input.
+    for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+      const stanli::Op& op = g.ops[oi];
+      int k0 = 0, k1 = -1;  // inclusive arg range to snapshot
+      if (op.opcode == stanli::OP_MUL || op.opcode == stanli::OP_FMA ||
+          op.opcode == stanli::OP_GEMM) {
+        k0 = 0;
+        k1 = 1;
+      } else if (op.opcode == stanli::OP_NORMAL_ID_GLM_LPDF) {
+        k0 = 4;
+        k1 = 4;
+      } else if (op.opcode == stanli::OP_CONSTRAIN_CHOL_CORR) {
+        k0 = 0;
+        k1 = 0;
+      } else {
+        continue;
+      }
+      for (int k = k0; k <= k1 && k < op.n_in; ++k)
+        if (p.val_off.count(op.in[k])) p.bwd_val_snap.insert(op.in[k]);
+    }
+    for (int s : p.bwd_val_snap) {
+      p.ivsnap_off[s] = off;
+      off += g.slots[s].len;
+    }
+    {
+      Emitter probe{g, L, p, fill_slots, ""};
+      int64_t aoff = 0;
+      for (int s : p.internal) {
+        int ncons = 0;
+        for (int i = p.op_begin; i < p.op_end; ++i)
+          for (int k = 0; k < g.ops[i].n_in; ++k)
+            if (g.ops[i].in[k] == s) ++ncons;
+        if (ncons > 0) {
+          p.iadj_off[s] = aoff;
+          aoff += g.slots[s].len;
+        }
+      }
+      p.iadj_base = 0;
+      p.iadj_len = aoff;
+      for (int oi = p.op_begin; oi < p.op_end; ++oi)
+        register_temps(g, g.ops[oi], oi, probe, p, off);
+    }
+    p.scratch_len = off;
+
+    std::vector<std::string> idata_names(g.ops.size());
+    std::map<std::string, std::vector<int>> idatas;
+    for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+      const stanli::Op& op = g.ops[oi];
+      if (op.opcode == stanli::OP_GATHER ||
+          op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF) {
+        const std::string nm = "id" + std::to_string(oi);
+        idata_names[oi] = nm;
+        idatas[nm] = std::vector<int>(op.idata, op.idata + op.n_idata);
+      }
+    }
+
+    const std::string sofile = cachedir + "/" + p.key + ".so";
+    const std::string cfile = cachedir + "/" + p.key + ".c";
+    const std::string sym = "fortk_r_" + p.key;
+    const bool have = !skip_cache && ::access(sofile.c_str(), R_OK) == 0;
+
+    double t1 = now_s();
+    size_t c_bytes = 0;
+    if (!have) {
+      std::string ctext = emit_region_c(g, L, p, fill_slots, idata_names, idatas);
+      c_bytes = ctext.size();
+      {
+        std::ofstream f(cfile);
+        f << ctext;
+        if (!f) reject("cannot write " + cfile);
+      }
+      const double dt = compile_so(cc, cfile, sofile);
+      t_clang += dt;
+      ++misses;
+      std::printf("REGION %zu key=%s ops=%d scratch=%lld c_bytes=%zu clang_s=%.3f miss\n",
+                  r, p.key.c_str(), p.op_end - p.op_begin,
+                  (long long)p.scratch_len, c_bytes, dt);
+    } else {
+      ++hits;
+      std::printf("REGION %zu key=%s ops=%d scratch=%lld hit\n", r, p.key.c_str(),
+                  p.op_end - p.op_begin, (long long)p.scratch_len);
+    }
+    t1 = now_s();
+    void* h = ::dlopen(sofile.c_str(), RTLD_NOW);
+    if (!h) reject(std::string("dlopen: ") + ::dlerror());
+    auto art = std::make_shared<RegionArtifact>();
+    art->so_handle = h;
+    art->so_path = sofile;
+    art->fwd = (void (*)(double*, double*))::dlsym(h, (sym + "_fwd").c_str());
+    art->bwd =
+        (void (*)(double*, double*, double*))::dlsym(h, (sym + "_bwd").c_str());
+    if (!art->fwd || !art->bwd) reject("dlsym failed for " + sym);
+    t_dlopen += now_s() - t1;
+
+    int64_t abeg = std::numeric_limits<int64_t>::max(), aend = 0;
+    for (int s : p.live_in)
+      if (L.adj_off[s] >= 0) {
+        abeg = std::min(abeg, L.adj_off[s]);
+        aend = std::max(aend, L.adj_off[s] + g.slots[s].len);
+      }
+    for (int s : p.live_out) {
+      abeg = std::min(abeg, L.adj_off[s]);
+      aend = std::max(aend, L.adj_off[s] + g.slots[s].len);
+    }
+    art->adj_span_begin = abeg == std::numeric_limits<int64_t>::max() ? 0 : abeg;
+    art->adj_span_len = abeg == std::numeric_limits<int64_t>::max() ? 0 : aend - abeg;
+    for (int s : p.live_in) {
+      art->in_val_off.push_back(L.off[s]);
+      art->in_len.push_back(g.slots[s].len);
+      art->in_adj_off.push_back(L.adj_off[s]);
+    }
+    for (int s : p.live_out) {
+      art->out_val_off.push_back(L.off[s]);
+      art->out_len.push_back(g.slots[s].len);
+      art->out_adj_off.push_back(L.adj_off[s]);
+    }
+    art->out0_val_off = L.off[p.live_out[0]];
+    art->out0_adj_off = L.adj_off[p.live_out[0]];
+    art->scratch_len = p.scratch_len;
+    art->key = p.key;
+
+    g2.udata_pool.push_back(art);
+    g2.ops[region_at[r]].udata = art.get();
+    for (size_t k = 2; k < p.live_out.size(); ++k) {
+      auto mk = std::make_shared<RegionArtifact>();
+      mk->marker = true;
+      g2.udata_pool.push_back(mk);
+      g2.ops[region_at[r] + k - 1].udata = mk.get();
+    }
+    artifacts.push_back(art);
+  }
+  const double t_emit = now_s() - t_regions_start - t_clang - t_dlopen;
+
+  // ---- executors ----
+  t0 = now_s();
+  stanli::Executor ex0(g);
+  cm.bind(ex0);
+  stanli::Executor ex1(std::move(g2));
+  cm.bind(ex1);
+  const double t_exec = now_s() - t0;
+  const int64_t np = ex0.n_params();
+  if ((int64_t)ex1.n_params() != np) reject("param count mismatch");
+
+  std::printf("FORTK name=%s nparams=%lld ops=%zu->%zu regions=%zu "
+              "stanc_s=%.3f lower_s=%.3f carve_s=%.3f emit_s=%.3f "
+              "clang_s=%.3f dlopen_s=%.3f exec_s=%.3f cache miss/hit=%d/%d\n",
+              name.c_str(), (long long)np, g.ops.size(), ex1.graph().ops.size(),
+              plans.size(), t_stanc, t_lower, t_carve, t_emit, t_clang,
+              t_dlopen, t_exec, misses, hits);
+
+  int rc = 0;
+
+  // Debug: compare live-out VALUES after one forward.
+  if (std::getenv("FORTK_DEBUG_VALUES")) {
+    std::vector<double> pt(np), gr(np);
+    std::mt19937 rng(20260826u);
+    std::normal_distribution<double> n01(0.0, 1.0);
+    for (int64_t k = 0; k < np; ++k) pt[k] = n01(rng);
+    std::memcpy(ex0.params_data(), pt.data(), sizeof(double) * np);
+    std::memcpy(ex1.params_data(), pt.data(), sizeof(double) * np);
+    if (std::getenv("FORTK_DEBUG_FLIP")) {
+      ex1.gradient(gr.data());
+      ex0.gradient(gr.data());
+    } else {
+      ex0.gradient(gr.data());
+      ex1.gradient(gr.data());
+    }
+    if (const char* sl = std::getenv("FORTK_DEBUG_SLOTS")) {
+      std::istringstream iss(sl);
+      int so;
+      while (iss >> so) {
+        const double* a = ex0.value_ptr(so);
+        const double* b = ex1.value_ptr(so);
+        std::fprintf(stderr, "s%d exec:", so);
+        for (int64_t k = 0; k < std::min<int64_t>(g.slots[so].len, 8); ++k)
+          std::fprintf(stderr, " %.17g", a[k]);
+        std::fprintf(stderr, "\n   fused:");
+        for (int64_t k = 0; k < std::min<int64_t>(g.slots[so].len, 8); ++k)
+          std::fprintf(stderr, " %.17g", b[k]);
+        std::fprintf(stderr, "\n");
+      }
+    }
+    if (std::getenv("FORTK_DEBUG_MVN")) {
+      auto dump_mvns = [](const char* tag, const stanli::Graph& gg) {
+        int shown = 0;
+        for (size_t i = 0; i < gg.ops.size() && shown < 3; ++i) {
+          const stanli::Op& op = gg.ops[i];
+          if (op.opcode != stanli::OP_MULTI_NORMAL_CHOL_LPDF) continue;
+          std::fprintf(stderr,
+                       "%s MVN op%zu v=%02x n_in=%d in=[%d,%d,%d] "
+                       "n_idata=%lld idata=[%d,%d,...] slotlens=[%lld,%lld,%lld]\n",
+                       tag, i, op.variant, op.n_in, op.in[0], op.in[1],
+                       op.in[2], (long long)op.n_idata, op.idata ? op.idata[0] : -999,
+                       op.n_idata > 1 ? op.idata[1] : -999,
+                       (long long)gg.slots[op.in[0]].len,
+                       (long long)gg.slots[op.in[1]].len,
+                       (long long)gg.slots[op.in[2]].len);
+          ++shown;
+        }
+      };
+      dump_mvns("ex0", ex0.graph());
+      dump_mvns("ex1", ex1.graph());
+    }
+    if (std::getenv("FORTK_DEBUG_ALL")) {
+      for (size_t so = 0; so < g.slots.size(); ++so) {
+        const double* a = ex0.value_ptr((int)so);
+        const double* b = ex1.value_ptr((int)so);
+        double md = 0;
+        for (int64_t k = 0; k < g.slots[so].len; ++k)
+          md = std::max(md, std::fabs(a[k] - b[k]));
+        if (md > 1e-12)
+          std::fprintf(stderr, "DIVERGE s%d len=%lld maxabs=%.6g\n", (int)so,
+                       (long long)g.slots[so].len, md);
+      }
+      std::fprintf(stderr, "lp exec=%.17g fused=%.17g\n", ex0.forward(),
+                   ex1.forward());
+    }
+    for (size_t r = 0; r < plans.size(); ++r)
+      for (int so : plans[r].live_out) {
+        const double* a = ex0.value_ptr(so);
+        const double* b = ex1.value_ptr(so);
+        std::fprintf(stderr, "live_out s%d len=%lld exec:", so,
+                     (long long)g.slots[so].len);
+        for (int64_t k = 0; k < std::min<int64_t>(g.slots[so].len, 8); ++k)
+          std::fprintf(stderr, " %.17g", a[k]);
+        std::fprintf(stderr, "\n             fused:");
+        for (int64_t k = 0; k < std::min<int64_t>(g.slots[so].len, 8); ++k)
+          std::fprintf(stderr, " %.17g", b[k]);
+        std::fprintf(stderr, "\n");
+      }
+  }
+
+  // ---- gate (a): gradient parity, 64 seeded points ----
+  if (do_verify) {
+    std::mt19937 rng(20260826u);
+    std::normal_distribution<double> n01(0.0, 1.0);
+    std::vector<double> pt(np), g0v(np), g1v(np);
+    double worst_g = 0, worst_l = 0;
+    const bool dbg = std::getenv("FORTK_DEBUG") != nullptr;
+    for (int it = 0; it < 64; ++it) {
+      for (int64_t k = 0; k < np; ++k) pt[k] = n01(rng);
+      std::memcpy(ex0.params_data(), pt.data(), sizeof(double) * np);
+      std::memcpy(ex1.params_data(), pt.data(), sizeof(double) * np);
+      const double l0 = ex0.gradient(g0v.data());
+      const double l1 = ex1.gradient(g1v.data());
+      double dn = 0, dd = 0;
+      for (int64_t k = 0; k < np; ++k) {
+        const double e = g1v[k] - g0v[k];
+        dn += e * e;
+        dd += g0v[k] * g0v[k];
+      }
+      worst_g = std::max(worst_g, std::sqrt(dn / dd));
+      worst_l =
+          std::max(worst_l, std::fabs(l1 - l0) / std::max(std::fabs(l0), 1e-12));
+      if (dbg && it < 2) {
+        std::fprintf(stderr, "pt%d lp %.17g vs %.17g\n", it, l0, l1);
+        for (int64_t k = 0; k < np; ++k)
+          std::fprintf(stderr, "  g[%lld] exec=%+.15e fused=%+.15e\n",
+                       (long long)k, g0v[k], g1v[k]);
+      }
+    }
+    const bool pass = worst_g < 1e-9 && worst_l < 1e-9;
+    std::printf("VERIFY points=64 seed=20260826 grad_relL2_max=%.3e "
+                "logp_rel_max=%.3e GATE_CORRECTNESS=%s\n",
+                worst_g, worst_l, pass ? "PASS" : "FAIL");
+    if (!pass) rc = 1;
+  }
+
+  // ---- gate (b): perf ----
+  if (do_bench) {
+    std::vector<double> theta(np);
+    for (int64_t i = 0; i < np; ++i)
+      theta[i] = 0.1 + 0.05 * (i % 7) - 0.15 * (i % 3);
+    std::memcpy(ex0.params_data(), theta.data(), sizeof(double) * np);
+    std::memcpy(ex1.params_data(), theta.data(), sizeof(double) * np);
+    std::vector<double> grad(np);
+    double sink = 0;
+    {
+      auto w0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 1000; ++i) {
+        sink += ex0.gradient(grad.data());
+        sink += ex1.gradient(grad.data());
+        if (std::chrono::steady_clock::now() - w0 >
+            std::chrono::milliseconds(300))
+          break;
+      }
+    }
+    int64_t iters = 0;
+    {
+      auto t1 = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - t1 <
+             std::chrono::milliseconds(250)) {
+        for (int i = 0; i < 100; ++i) {
+          sink += ex0.gradient(grad.data());
+          sink += ex1.gradient(grad.data());
+        }
+        iters += 100;
+      }
+      iters = std::min<int64_t>(20000000, std::max<int64_t>(1000, iters * 4));
+    }
+    std::vector<double> a_ns(3), b_ns(3);
+    for (int rep = 0; rep < 3; ++rep) {
+      auto t1 = std::chrono::steady_clock::now();
+      for (int64_t i = 0; i < iters; ++i) sink += ex0.gradient(grad.data());
+      auto t2 = std::chrono::steady_clock::now();
+      a_ns[rep] =
+          std::chrono::duration<double, std::nano>(t2 - t1).count() / iters;
+      t1 = std::chrono::steady_clock::now();
+      for (int64_t i = 0; i < iters; ++i) sink += ex1.gradient(grad.data());
+      t2 = std::chrono::steady_clock::now();
+      b_ns[rep] =
+          std::chrono::duration<double, std::nano>(t2 - t1).count() / iters;
+    }
+    std::sort(a_ns.begin(), a_ns.end());
+    std::sort(b_ns.begin(), b_ns.end());
+    std::printf("BENCH_EXEC iters=%lld unfused_ns=%.1f fused_ns=%.1f ratio=%.3f "
+                "unfused_reps=[%.1f,%.1f,%.1f] fused_reps=[%.1f,%.1f,%.1f] "
+                "sink=%.6g\n",
+                (long long)iters, a_ns[1], b_ns[1], a_ns[1] / b_ns[1], a_ns[0],
+                a_ns[1], a_ns[2], b_ns[0], b_ns[1], b_ns[2], sink);
+
+    // kernel-only: the region fns called directly (F-3-comparable), each
+    // iteration clearing exactly the region-touched adjoint cells.
+    {
+      std::vector<std::vector<double>> scratch(plans.size());
+      for (size_t r = 0; r < plans.size(); ++r)
+        scratch[r].assign((size_t)artifacts[r]->scratch_len + 8, 0.0);
+      std::vector<double> arena((size_t)L.n_values, 0.0);
+      // Prime the arena from the fused executor after a forward: fills,
+      // params, and every surviving op's output land at the right offsets.
+      ex1.gradient(grad.data());
+      for (size_t s = 0; s < g.slots.size(); ++s)
+        std::memcpy(arena.data() + L.off[s], ex1.value_ptr((int)s),
+                    sizeof(double) * (size_t)g.slots[s].len);
+      int64_t maxend = 0;
+      for (auto& a : artifacts)
+        maxend = std::max(maxend, a->adj_span_begin + a->adj_span_len);
+      std::vector<double> adjbuf((size_t)std::max<int64_t>(maxend, 8), 0.0);
+      double lsum = 0;
+      auto run_k = [&]() {
+        for (size_t r = 0; r < plans.size(); ++r) {
+          RegionArtifact* a = artifacts[r].get();
+          if (a->adj_span_len > 0)
+            std::memset(adjbuf.data() + a->adj_span_begin, 0,
+                        sizeof(double) * (size_t)a->adj_span_len);
+          a->fwd(arena.data(), scratch[r].data());
+          a->bwd(arena.data(), adjbuf.data(), scratch[r].data());
+          lsum += arena[a->out0_val_off];
+        }
+      };
+      for (int i = 0; i < 200; ++i) run_k();
+      const int64_t kit = std::min<int64_t>(iters, 2000000);
+      auto t1 = std::chrono::steady_clock::now();
+      for (int64_t i = 0; i < kit; ++i) run_k();
+      auto t2 = std::chrono::steady_clock::now();
+      const double kns =
+          std::chrono::duration<double, std::nano>(t2 - t1).count() / kit;
+      std::printf("BENCH_KERNEL region_fns_ns=%.1f regions=%zu sink=%.6g\n",
+                  kns, plans.size(), lsum);
+    }
+
+    if (profile) {
+      std::vector<double> gr(np);
+      ex1.set_profile(true);
+      for (int i = 0; i < 500; ++i) ex1.gradient(gr.data());
+      std::printf("PROFILE fused:\n%s", ex1.profile_report().c_str());
+      ex0.set_profile(true);
+      for (int i = 0; i < 500; ++i) ex0.gradient(gr.data());
+      std::printf("PROFILE unfused:\n%s", ex0.profile_report().c_str());
+    }
+  }
+
+  // ---- gate (c): sampling smoke ----
+  if (sample_w > 0 && sample_s > 0) {
+    stanli::NutsConfig cfg;
+    cfg.seed = 20260826u;
+    cfg.chain_id = 1;
+    cfg.warmup = sample_w;
+    cfg.samples = sample_s;
+    cfg.max_depth = 10;
+    stanli::SamplerStats st0, st1;
+    auto d0 = stanli::run_nuts(ex0, cfg, &st0);
+    auto d1 = stanli::run_nuts(ex1, cfg, &st1);
+    double maxd = -1;
+    size_t ndiff = 0;
+    if (d0.size() == d1.size() && !d0.empty()) {
+      maxd = 0;
+      for (size_t i = 0; i < d0.size(); ++i)
+        for (size_t k = 0; k < d0[i].size(); ++k) {
+          const double e = std::fabs(d1[i][k] - d0[i][k]);
+          maxd = std::max(maxd, e);
+          if (e != 0.0) ++ndiff;
+        }
+    }
+    int div0 = -1, div1 = -1;
+    double lp_maxd = -1;
+    if (st0.rows.size() == st1.rows.size() && !st0.rows.empty()) {
+      div0 = div1 = 0;
+      lp_maxd = 0;
+      for (size_t i = 0; i < st0.rows.size(); ++i) {
+        div0 += (int)st0.rows[i][5];
+        div1 += (int)st1.rows[i][5];
+        lp_maxd =
+            std::max(lp_maxd, std::fabs(st1.rows[i][0] - st0.rows[i][0]));
+      }
+    }
+    const bool bitwise = maxd == 0.0 && ndiff == 0;
+    std::printf("SAMPLE seed=%u warmup=%d samples=%d draws=%zu/%zu bitwise=%s "
+                "max_abs_diff=%.3e ndiff=%zu lp_max_abs_diff=%.3e "
+                "divergences=%d/%d\n",
+                cfg.seed, sample_w, sample_s, d0.size(), d1.size(),
+                bitwise ? "YES" : "NO", maxd, ndiff, lp_maxd, div0, div1);
+    if (!bitwise) {
+      // Statistical equivalence: same-seed chains diverge through chaotic
+      // amplification of last-bit lp differences, so compare as independent
+      // chains from the same posterior — per-coordinate z-scores of the
+      // mean difference (|m0-m1| / pooled MC error).
+      for (uint32_t seed : {1u, 7u, 42u}) {
+        stanli::NutsConfig c2 = cfg;
+        c2.seed = seed;
+        auto a0 = stanli::run_nuts(ex0, c2, nullptr);
+        auto a1 = stanli::run_nuts(ex1, c2, nullptr);
+        double dm = -1, worst_z = 0;
+        int64_t worst_k = -1;
+        if (a0.size() == a1.size() && a0.size() > 1) {
+          const size_t n = a0.size();
+          std::vector<double> m0(np, 0.0), m1(np, 0.0), q0(np, 0.0);
+          for (size_t i = 0; i < n; ++i)
+            for (int64_t k = 0; k < np; ++k) {
+              m0[k] += a0[i][k];
+              m1[k] += a1[i][k];
+              q0[k] += a0[i][k] * a0[i][k];
+            }
+          for (int64_t k = 0; k < np; ++k) {
+            m0[k] /= n;
+            m1[k] /= n;
+            q0[k] = q0[k] / n - m0[k] * m0[k];
+            const double sd = std::sqrt(std::max(q0[k], 0.0));
+            // Two independent chains of n draws each: se of the mean
+            // difference ~ sd * sqrt(2 / ess); ess<=n, use n (conservative
+            // z underestimate would be sd*sqrt(2/n) — we use ess=n).
+            const double se = sd * std::sqrt(2.0 / (double)n);
+            const double z = se > 0 ? std::fabs(m0[k] - m1[k]) / se : 0.0;
+            if (z > worst_z) {
+              worst_z = z;
+              worst_k = k;
+            }
+            dm = std::max(dm, std::fabs(m0[k] - m1[k]));
+          }
+        }
+        std::printf(
+            "SAMPLE seed=%u draws=%zu/%zu max_mean_diff=%.3e "
+            "worst_z=%.2f at coord=%lld\n",
+            seed, a0.size(), a1.size(), dm, worst_z, (long long)worst_k);
+      }
+    }
+  }
+
+  return rc;
+}
