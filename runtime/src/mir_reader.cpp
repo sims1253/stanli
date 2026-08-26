@@ -89,6 +89,18 @@ Expr read_expr_pattern(const Node& p) {
   if (p.head_is("Var")) {
     e.kind = Expr::Var;
     e.name = p[1].atom;
+  } else if (p.head_is("TupleProjection")) {
+    // (TupleProjection ((pattern (Var t)) (meta ...)) <1-based index>): the
+    // stanc3 eigh fusion's projection of an eigendecompose_sym tuple. The
+    // wrapped operand is an ordinary pattern node; the index selects the
+    // component (1 matrix / 2 vector for eigendecompose_sym).
+    e.kind = Expr::TupleProjection;
+    if (p.size() == 3 && !p[1].is_atom() && p[2].is_atom()) {
+      e.args.push_back(read_expr(p[1]));
+      e.lit_i = std::stol(p[2].atom);
+    } else {
+      e.raw = dump(p);
+    }
   } else if (p.head_is("Lit")) {
     const std::string& k = p[1].atom;
     const std::string& v = p[2].atom;
@@ -181,12 +193,19 @@ Expr read_expr(const Node& n) {
     if (!m.is_atom()) {
       if (const Node* t = field(m, "type_")) {
         const Node& type = (*t)[1];
-        e.unsized = read_unsized(type);
-        if (e.unsized.leaf != UnsizedLeaf::Unknown) {
-          e.type_ = e.unsized.depth ? "UArray" : type.atom;
+        if (!type.is_atom() && type.head_is("UTuple") && type.size() == 2) {
+          // The result type of an eigendecompose_sym call (and of the tuple
+          // variable it is assigned to). Structural views cannot describe
+          // it; the name is what the lowering dispatches on.
+          e.type_ = "UTuple";
         } else {
-          e.type_.clear();
-          e.raw = dump(type);
+          e.unsized = read_unsized(type);
+          if (e.unsized.leaf != UnsizedLeaf::Unknown) {
+            e.type_ = e.unsized.depth ? "UArray" : type.atom;
+          } else {
+            e.type_.clear();
+            e.raw = dump(type);
+          }
         }
       }
       if (const Node* a = field(m, "adlevel"))
@@ -203,6 +222,18 @@ SizedType read_sized(const Node& n) {
     return st;
   }
   st.base = n[0].atom;
+  if (st.base == "STuple") {
+    // (STuple ((SMatrix AoS d d) (SVector AoS d))): the component sized
+    // types live in one list child. Parsed and carried along; the lowering
+    // consumes only the eigendecompose_sym shape and fails others loudly.
+    if (n.size() == 2 && !n[1].is_atom()) {
+      for (size_t i = 0; i < n[1].size(); ++i)
+        st.tuple.push_back(read_sized(n[1][i]));
+    } else {
+      st.raw = dump(n);
+    }
+    return st;
+  }
   if (st.base == "SVector" || st.base == "SRowVector") {
     st.dims.push_back(read_expr(n[2]));  // n[1] is AoS/SoA mem pattern
   } else if (st.base == "SMatrix") {
@@ -295,12 +326,42 @@ Stmt read_stmt(const Node& n) {
   if (head == "Decl") {
     s.kind = Stmt::Decl;
     if (const Node* id = field(p, "decl_id")) s.decl_id = (*id)[1].atom;
-    if (const Node* ad = field(p, "decl_adtype"))
-      s.decl_data_only = (*ad)[1].is_atom() && (*ad)[1].atom == "DataOnly";
+    if (const Node* ad = field(p, "decl_adtype")) {
+      const Node& adv = (*ad)[1];
+      if (adv.is_atom()) {
+        s.decl_data_only = adv.atom == "DataOnly";
+      } else if (adv.head_is("TupleAD")) {
+        // (TupleAD (AutoDiffable AutoDiffable)): the components' adlevels
+        // live in one list child. All-AutoDiffable is the log_prob form;
+        // all-DataOnly is generated quantities' double-path re-declaration
+        // of the same tuple (handled by the same lowering, which takes the
+        // differentiation level from the operand). A mixed tuple has no
+        // meaning to stanli and must not silently become either.
+        if (adv.size() != 2 || adv[1].is_atom())
+          throw std::runtime_error("mir: malformed tuple decl adlevel " +
+                                   dump(adv, 80));
+        bool any_auto = false, any_data = false;
+        for (size_t i = 0; i < adv[1].size(); ++i) {
+          if (!adv[1][i].is_atom() ||
+              (adv[1][i].atom != "AutoDiffable" &&
+               adv[1][i].atom != "DataOnly"))
+            throw std::runtime_error("mir: unsupported tuple decl adlevel " +
+                                     dump(adv, 80));
+          any_auto |= adv[1][i].atom == "AutoDiffable";
+          any_data |= adv[1][i].atom == "DataOnly";
+        }
+        if (any_auto && any_data)
+          throw std::runtime_error("mir: mixed tuple decl adlevel " +
+                                   dump(adv, 80));
+        s.decl_data_only = any_data;
+      }
+    }
     if (const Node* dt = field(p, "decl_type")) {
       const Node& t = (*dt)[1];  // (Sized ST) or (Unsized T)
-      s.decl_type = t.head_is("Sized") ? read_sized(t[1]) : SizedType{};
-      if (!t.head_is("Sized")) {
+      if (t.head_is("Sized")) {
+        s.decl_type = read_sized(t[1]);
+      } else {
+        s.decl_type = SizedType{};
         s.decl_type.raw = dump(t);
         // stanc3 declares scalar temporaries unsized. A vectorized `T[,]`
         // whose location is a container loops over the elements and hoists
@@ -313,6 +374,14 @@ Stmt read_stmt(const Node& n) {
             s.decl_type.base = "SReal";
           else if (t[1].atom == "UInt")
             s.decl_type.base = "SInt";
+        }
+        // The eigh fusion's unsized tuple spelling ((Unsized (UTuple ...))):
+        // mark it so the lowering recognizes and skips the declaration the
+        // same way as the sized form; the component sizes come from the
+        // eigendecompose_sym operand either way.
+        if (t.size() > 1 && !t[1].is_atom() && t[1].head_is("UTuple")) {
+          s.decl_type.base = "STuple";
+          s.decl_type.raw.clear();
         }
       }
     }
