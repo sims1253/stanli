@@ -363,6 +363,17 @@ struct Emitter {
   // are read back from the scratch spill span. Adjoint accessors are
   // bwd-only (internal adjoints live in a bwd-local array `la`).
   bool fwd_mode = true;
+  // F-4b direct path: when the carved graph is EXACTLY one region covering
+  // all ops, the same per-op emitters also produce ONE self-contained fn
+  // `fortk_grad_direct(params, nparams, grad_out, logp_out)`. Only the
+  // storage accessors change: params read from the `params` argument (they
+  // are the arena prefix), fills from per-fill static arrays `D{off}`
+  // installed at load, the result from a local `res`, and adjoints from a
+  // local `ga[np]` array (params) / the literal 1.0 (the result cell the
+  // executor seeds). Everything stays in one function scope so the fwd->bwd
+  // scratch round-trip can be forwarded through registers (SROA), which the
+  // two-call region ABI structurally forbids.
+  bool direct = false;
 
   bool is_internal(int s) const { return p.val_off.count(s) != 0; }
   bool is_snap(int s) const {
@@ -373,7 +384,11 @@ struct Emitter {
   // Value element reference.
   std::string vref(int s, const std::string& i) {
     if (is_internal(s)) {
-      if (fwd_mode) {
+      // Direct mode: one function scope, so the backward reads the
+      // forward's value locals directly — no scratch spill round-trip
+      // (F-3's single-function style; the spill exists only to carry
+      // values across the region ABI's two calls).
+      if (fwd_mode || direct) {
         const int64_t o = p.val_off.at(s);
         return len(s) == 1 ? "v" + std::to_string(o)
                            : "v" + std::to_string(o) + "[" + i + "]";
@@ -389,6 +404,18 @@ struct Emitter {
       return len(s) == 1 ? "S[" + std::to_string(o) + "]"
                          : "S[" + std::to_string(o) + "+" + i + "]";
     }
+    if (direct) {
+      // Params are the arena prefix (bind_), so arena[off] == params[off].
+      if (g.slots[s].is_param) {
+        const int64_t o = L.off[s];
+        return len(s) == 1 ? "params[" + std::to_string(o) + "]"
+                           : "params[" + std::to_string(o) + "+" + i + "]";
+      }
+      if (s == g.result_slot) return "res";
+      const int64_t o = L.off[s];
+      return len(s) == 1 ? "fortk_D" + std::to_string(o) + "[0]"
+                         : "fortk_D" + std::to_string(o) + "[" + i + "]";
+    }
     const int64_t o = L.off[s];
     return len(s) == 1 ? "arena[" + std::to_string(o) + "]"
                        : "arena[" + std::to_string(o) + "+" + i + "]";
@@ -397,8 +424,17 @@ struct Emitter {
 
   // Pointer to a slot's storage (element 0).
   std::string vptr(int s) {
-    if (is_internal(s)) return "S + " + std::to_string(p.val_off.at(s));
+    if (is_internal(s)) {
+      // Direct mode keeps internal values in locals, not in S.
+      if (direct) reject("direct: pointer to region-internal slot");
+      return "S + " + std::to_string(p.val_off.at(s));
+    }
     if (is_snap(s)) return "S + " + std::to_string(p.snap_off.at(s));
+    if (direct) {
+      if (g.slots[s].is_param)
+        return "params + " + std::to_string(L.off[s]);
+      return "fortk_D" + std::to_string(L.off[s]);
+    }
     return "arena + " + std::to_string(L.off[s]);
   }
 
@@ -411,6 +447,15 @@ struct Emitter {
       return len(s) == 1 ? "la[" + std::to_string(o) + "]"
                          : "la[" + std::to_string(o) + "+" + i + "]";
     }
+    if (direct) {
+      if (g.slots[s].is_param) {
+        const int64_t a = L.adj_off[s];
+        return len(s) == 1 ? "ga[" + std::to_string(a) + "]"
+                           : "ga[" + std::to_string(a) + "+" + i + "]";
+      }
+      if (s == g.result_slot) return "1.0";  // executor seeds exactly 1.0
+      return "";                             // fills carry no adjoint cell
+    }
     const int64_t a = L.adj_off[s];
     if (a < 0) return "";
     return len(s) == 1 ? "adj[" + std::to_string(a) + "]"
@@ -419,11 +464,12 @@ struct Emitter {
   std::string out_adj(int s, const std::string& i) { return aref_adj(s, i); }
 
   std::string temp(const std::string& name) {
-    if (fwd_mode) return "t" + std::to_string(p.temp_off.at(name)) + "[0]";
+    if (fwd_mode || direct)
+      return "t" + std::to_string(p.temp_off.at(name)) + "[0]";
     return "S[" + std::to_string(p.temp_off.at(name)) + "]";
   }
   std::string temp(const std::string& name, const std::string& i) {
-    if (fwd_mode)
+    if (fwd_mode || direct)
       return "t" + std::to_string(p.temp_off.at(name)) + "[" + i + "]";
     return "S[" + std::to_string(p.temp_off.at(name)) + "+" + i + "]";
   }
@@ -1456,12 +1502,15 @@ void register_temps(const stanli::Graph& g, const stanli::Op& op, int oi,
 std::string emit_region_c(const stanli::Graph& g, const Layout& L,
                           RegionPlan& p, const std::set<int>& fill_slots,
                           const std::vector<std::string>& idata_names,
-                          const std::map<std::string, std::vector<int>>& idatas) {
+                          const std::map<std::string, std::vector<int>>& idatas,
+                          bool direct = false) {
   Emitter em{g, L, p, fill_slots, ""};
+  em.direct = direct;
   const std::string fname = "fortk_r_" + p.key;
   std::string out;
   out += "/* fortk T1-region emitted — ops [" + std::to_string(p.op_begin) +
-         "," + std::to_string(p.op_end) + ") key=" + p.key + " */\n";
+         "," + std::to_string(p.op_end) + ") key=" + p.key +
+         (direct ? " DIRECT" : "") + " */\n";
   out += "#include <math.h>\n#include <string.h>\n\n";
   out += "static const double NEG_LOG_SQRT_TWO_PI = -0.918938533204672741780329736406;\n";
   out += "static const double LOG_PI = 1.14472988584940017414342735135;\n";
@@ -1474,6 +1523,18 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       out += std::to_string(arr[i]) + ",";
     }
     out += "\n};\n";
+  }
+  if (direct) {
+    // Per-fill data arrays (named by value-arena offset; global so the tool
+    // can dlsym them — static symbols stay local). The tool installs the
+    // dataset at load via dlsym + memcpy, keeping the artifact keyed on
+    // structure only (F-4 cache doctrine). Unreferenced fills (unused data
+    // columns) survive because they are externally visible.
+    for (int s : fill_slots) {
+      const int64_t l = g.slots[s].len;
+      out += "double fortk_D" + std::to_string(L.off[s]) + "[" +
+             std::to_string(l < 1 ? 1 : l) + "];\n";
+    }
   }
   out += "\n";
 
@@ -1512,22 +1573,27 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
       default: reject("emit fwd unreachable");
     }
   }
-  // Spill temps (partials + bwd-referenced values) to scratch.
-  for (const auto& [nm, tlen] : p.temp_off) {
-    const int64_t toff = tlen;
-    (void)toff;
-    const int64_t l = p.temp_len.at(nm);
-    if (l <= 1)
-      em.emit("S[" + std::to_string(tlen) + "] = t" + std::to_string(tlen) +
-              "[0];");
-    else
-      em.emit("memcpy(S + " + std::to_string(tlen) + ", t" +
-              std::to_string(tlen) + ", sizeof(double) * " +
-              std::to_string(l) + ");");
+  // Spill temps (partials + bwd-referenced values) to scratch. Region ABI
+  // only — the direct fn is one scope, so its backward reads the temps and
+  // value locals directly and there is nothing to spill.
+  if (!direct) {
+    for (const auto& [nm, tlen] : p.temp_off) {
+      const int64_t toff = tlen;
+      (void)toff;
+      const int64_t l = p.temp_len.at(nm);
+      if (l <= 1)
+        em.emit("S[" + std::to_string(tlen) + "] = t" + std::to_string(tlen) +
+                "[0];");
+      else
+        em.emit("memcpy(S + " + std::to_string(tlen) + ", t" +
+                std::to_string(tlen) + ", sizeof(double) * " +
+                std::to_string(l) + ");");
+    }
   }
   // Debug: spill internal values to the arena so the slot-diff dump can
-  // see them (pure stores, semantics unchanged).
-  if (std::getenv("FORTK_DEBUG_SPILL")) {
+  // see them (pure stores, semantics unchanged). Region mode only — the
+  // direct fn has no arena.
+  if (!direct && std::getenv("FORTK_DEBUG_SPILL")) {
     for (int sl : p.internal) {
       const int64_t l = g.slots[sl].len;
       if (l == 1)
@@ -1539,16 +1605,19 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
                 std::to_string(l) + ");");
     }
   }
-  // Spill the backward-referenced internal values to scratch.
-  for (int s : p.bwd_val_snap) {
-    const int64_t so = p.ivsnap_off[s];
-    if (g.slots[s].len == 1)
-      em.emit("S[" + std::to_string(so) + "] = v" +
-              std::to_string(p.val_off[s]) + ";");
-    else
-      em.emit("memcpy(S + " + std::to_string(so) + ", v" +
-              std::to_string(p.val_off[s]) + ", sizeof(double) * " +
-              std::to_string(g.slots[s].len) + ");");
+  // Spill the backward-referenced internal values to scratch (region ABI
+  // only; see above).
+  if (!direct) {
+    for (int s : p.bwd_val_snap) {
+      const int64_t so = p.ivsnap_off[s];
+      if (g.slots[s].len == 1)
+        em.emit("S[" + std::to_string(so) + "] = v" +
+                std::to_string(p.val_off[s]) + ";");
+      else
+        em.emit("memcpy(S + " + std::to_string(so) + ", v" +
+                std::to_string(p.val_off[s]) + ", sizeof(double) * " +
+                std::to_string(g.slots[s].len) + ");");
+    }
   }
   std::string fwd_decls;
   for (int s : p.internal) {
@@ -1598,15 +1667,39 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
   }
   const std::string bwd_body = em.body;
 
-  out += "void " + fname + "_fwd(double* restrict arena, double* restrict S) {\n";
-  out += fwd_decls;
-  out += fwd_body + "}\n\n";
-  out += "void " + fname + "_bwd(double* restrict arena, double* restrict adj, double* restrict S) {\n";
-  if (p.iadj_len > 0)
-    out += "  double la[" + std::to_string(p.iadj_len) +
-           "]; memset(la, 0, sizeof(double) * " + std::to_string(p.iadj_len) +
-           ");\n";
-  out += bwd_body + "}\n";
+  if (!direct) {
+    out += "void " + fname + "_fwd(double* restrict arena, double* restrict S) {\n";
+    out += fwd_decls;
+    out += fwd_body + "}\n\n";
+    out += "void " + fname + "_bwd(double* restrict arena, double* restrict adj, double* restrict S) {\n";
+    if (p.iadj_len > 0)
+      out += "  double la[" + std::to_string(p.iadj_len) +
+             "]; memset(la, 0, sizeof(double) * " + std::to_string(p.iadj_len) +
+             ");\n";
+    out += bwd_body + "}\n";
+  } else {
+    // F-4b: the whole graph in ONE call — forward sweep, adjoint memset +
+    // seed (the seed is folded into the accessor: the result cell reads as
+    // the literal 1.0 the executor plants), reverse sweep, harvest. No
+    // dispatch, no ctx, no arena — the single scope lets the compiler keep
+    // the fwd->bwd spill values in registers.
+    out += "void fortk_grad_direct(const double* restrict params, int nparams, "
+           "double* restrict grad_out, double* restrict logp_out) {\n";
+    out += "  if (nparams != " + std::to_string(L.n_params) +
+           ") { *logp_out = -1.0/0.0; return; }\n";
+    out += fwd_decls;
+    out += "  double ga[" + std::to_string(L.n_params) + "];\n";
+    if (p.iadj_len > 0)
+      out += "  double la[" + std::to_string(p.iadj_len) + "];\n";
+    out += "  double res = 0.0;\n";
+    out += fwd_body;
+    out += "  *logp_out = res;\n";
+    out += "  memset(ga, 0, sizeof ga);\n";
+    if (p.iadj_len > 0) out += "  memset(la, 0, sizeof la);\n";
+    out += bwd_body;
+    out += "  memcpy(grad_out, ga, sizeof ga);\n";
+    out += "}\n";
+  }
   return out;
 }
 
@@ -1707,8 +1800,8 @@ int main(int argc, char** argv) {
   if (argc < 4) {
     std::fprintf(stderr,
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
-                 "[--name N] [--no-bench] [--no-verify] [--sample W S] "
-                 "[--profile] [--inspect] [--skip-cache]\n");
+                 "[--name N] [--no-bench] [--no-verify] [--no-direct] "
+                 "[--sample W S] [--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
   const std::string input = argv[1];
@@ -1716,13 +1809,14 @@ int main(int argc, char** argv) {
   const std::string outdir = argv[3];
   std::string name;
   bool do_bench = true, do_verify = true, inspect = false, profile = false,
-       skip_cache = false;
+       skip_cache = false, do_direct = true;
   int sample_w = 0, sample_s = 0;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
     else if (a == "--no-bench") do_bench = false;
     else if (a == "--no-verify") do_verify = false;
+    else if (a == "--no-direct") do_direct = false;
     else if (a == "--inspect") inspect = true;
     else if (a == "--profile") profile = true;
     else if (a == "--skip-cache") skip_cache = true;
@@ -1995,6 +2089,79 @@ int main(int argc, char** argv) {
               plans.size(), t_stanc, t_lower, t_carve, t_emit, t_clang,
               t_dlopen, t_exec, misses, hits);
 
+  // ---- F-4b (i): single-region direct path ----
+  // When the carve is EXACTLY one region covering every op (nothing left
+  // interpreted), also emit the self-contained fortk_grad_direct fn and
+  // verify + bench through it alongside the executor-installed path.
+  using DirectFn = void (*)(const double*, int, double*, double*);
+  DirectFn direct_fn = nullptr;
+  if (do_direct) {
+    bool eligible = plans.size() == 1 && plans[0].op_begin == 0 &&
+                    plans[0].op_end == (int)g.ops.size() &&
+                    plans[0].live_out.size() == 1 &&
+                    plans[0].live_out[0] == g.result_slot &&
+                    plans[0].snap.empty();
+    for (const auto& op : g.ops)
+      for (int k = 0; k < op.n_in; ++k)
+        if (op.in[k] == g.result_slot)
+          eligible = false;  // `res` local must stay single-assignment
+    if (eligible) {
+      RegionPlan& p = plans[0];
+      const std::string dkey = p.key + "-d2";
+      const std::string sofile = cachedir + "/" + dkey + ".so";
+      const std::string cfile = cachedir + "/" + dkey + ".c";
+      const bool have = !skip_cache && ::access(sofile.c_str(), R_OK) == 0;
+      double tdc = 0;
+      size_t c_bytes = 0;
+      if (!have) {
+        std::vector<std::string> idata_names(g.ops.size());
+        std::map<std::string, std::vector<int>> idatas;
+        for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+          const stanli::Op& op = g.ops[oi];
+          if (op.opcode == stanli::OP_GATHER ||
+              op.opcode == stanli::OP_BERNOULLI_LOGIT_LPMF) {
+            const std::string nm = "id" + std::to_string(oi);
+            idata_names[oi] = nm;
+            idatas[nm] =
+                std::vector<int>(op.idata, op.idata + op.n_idata);
+          }
+        }
+        const std::string ctext =
+            emit_region_c(g, L, p, fill_slots, idata_names, idatas, true);
+        c_bytes = ctext.size();
+        {
+          std::ofstream f(cfile);
+          f << ctext;
+          if (!f) reject("cannot write " + cfile);
+        }
+        tdc = compile_so(cc, cfile, sofile);
+      }
+      void* dh = ::dlopen(sofile.c_str(), RTLD_NOW);
+      if (!dh) reject(std::string("dlopen direct: ") + ::dlerror());
+      direct_fn = (DirectFn)::dlsym(dh, "fortk_grad_direct");
+      if (!direct_fn) reject("dlsym fortk_grad_direct");
+      // Install the dataset: per-fill static arrays, keyed by value-arena
+      // offset. Keeps the cached artifact structure-only.
+      for (const auto& f : cm.fills) {
+        void* dst = ::dlsym(dh, ("fortk_D" + std::to_string(L.off[f.first])).c_str());
+        if (!dst) reject("dlsym D-fill for slot " + std::to_string(f.first));
+        if ((int64_t)f.second.size() != g.slots[f.first].len)
+          reject("fill length mismatch slot " + std::to_string(f.first));
+        std::memcpy(dst, f.second.data(),
+                    sizeof(double) * f.second.size());
+      }
+      std::printf("DIRECT key=%s clang_s=%.3f%s c_bytes=%zu fill_arrays=%zu "
+                  "scratch=%lld\n",
+                  dkey.c_str(), tdc, have ? " hit" : " miss", c_bytes,
+                  cm.fills.size(), (long long)p.scratch_len);
+    } else {
+      std::printf("DIRECT ineligible: regions=%zu cover=[%d,%d) of %zu ops "
+                  "(needs exactly one region over all ops)\n",
+                  plans.size(), plans.empty() ? -1 : plans[0].op_begin,
+                  plans.empty() ? -1 : plans[0].op_end, g.ops.size());
+    }
+  }
+
   int rc = 0;
 
   // Debug: compare live-out VALUES after one forward.
@@ -2111,6 +2278,35 @@ int main(int argc, char** argv) {
                 "logp_rel_max=%.3e GATE_CORRECTNESS=%s\n",
                 worst_g, worst_l, pass ? "PASS" : "FAIL");
     if (!pass) rc = 1;
+
+    // F-4b gate (a): the direct fn against the UNMODIFIED executor.
+    if (direct_fn) {
+      std::mt19937 rng2(20260826u);
+      std::normal_distribution<double> n02(0.0, 1.0);
+      double worst_gd = 0, worst_ld = 0;
+      for (int it = 0; it < 64; ++it) {
+        for (int64_t k = 0; k < np; ++k) pt[k] = n02(rng2);
+        std::memcpy(ex0.params_data(), pt.data(), sizeof(double) * np);
+        const double l0 = ex0.gradient(g0v.data());
+        double ld = 0;
+        direct_fn(pt.data(), (int)np, g1v.data(), &ld);
+        double dn = 0, dd = 0;
+        for (int64_t k = 0; k < np; ++k) {
+          const double e = g1v[k] - g0v[k];
+          dn += e * e;
+          dd += g0v[k] * g0v[k];
+        }
+        worst_gd = std::max(worst_gd, std::sqrt(dn / dd));
+        worst_ld = std::max(worst_ld,
+                            std::fabs(ld - l0) /
+                                std::max(std::fabs(l0), 1e-12));
+      }
+      const bool passd = worst_gd < 1e-9 && worst_ld < 1e-9;
+      std::printf("VERIFY_DIRECT points=64 seed=20260826 grad_relL2_max=%.3e "
+                  "logp_rel_max=%.3e GATE_DIRECT_CORRECTNESS=%s\n",
+                  worst_gd, worst_ld, passd ? "PASS" : "FAIL");
+      if (!passd) rc = 1;
+    }
   }
 
   // ---- gate (b): perf ----
@@ -2204,6 +2400,70 @@ int main(int argc, char** argv) {
           std::chrono::duration<double, std::nano>(t2 - t1).count() / kit;
       std::printf("BENCH_KERNEL region_fns_ns=%.1f regions=%zu sink=%.6g\n",
                   kns, plans.size(), lsum);
+    }
+
+    // F-4b gate (b): kernel-only through the single direct fn (F-3 protocol:
+    // bench_grad-matched theta, in-C loop, 3 reps, median). With
+    // FORTK_DIRECT_REF=<f3.so>, the F-3 artifact (fortk_logp_grad) is timed
+    // interleaved in the SAME loop — the same-protocol reference the gate
+    // names ("within noise of 19.4 ns").
+    if (direct_fn) {
+      using F3Fn = void (*)(const double*, int, double*, double*);
+      F3Fn ref_fn = nullptr;
+      if (const char* ref = std::getenv("FORTK_DIRECT_REF")) {
+        void* rh = ::dlopen(ref, RTLD_NOW);
+        if (!rh) reject(std::string("dlopen ref: ") + ::dlerror());
+        ref_fn = (F3Fn)::dlsym(rh, "fortk_logp_grad");
+        if (!ref_fn) reject("dlsym ref fortk_logp_grad");
+      }
+      std::vector<double> gd(np), gr(np);
+      double lp = 0, lpr = 0, sinkd = 0;
+      direct_fn(theta.data(), (int)np, gd.data(), &lp);
+      if (ref_fn) ref_fn(theta.data(), (int)np, gr.data(), &lpr);
+      int64_t dit = 0;
+      {
+        auto t1 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t1 <
+               std::chrono::milliseconds(250)) {
+          for (int i = 0; i < 100; ++i) {
+            direct_fn(theta.data(), (int)np, gd.data(), &lp);
+            if (ref_fn) ref_fn(theta.data(), (int)np, gr.data(), &lpr);
+          }
+          dit += 100;
+        }
+      }
+      std::vector<double> d_ns(3), r_ns(3);
+      for (int rep = 0; rep < 3; ++rep) {
+        auto t1 = std::chrono::steady_clock::now();
+        for (int64_t i = 0; i < dit; ++i)
+          direct_fn(theta.data(), (int)np, gd.data(), &lp);
+        auto t2 = std::chrono::steady_clock::now();
+        d_ns[rep] =
+            std::chrono::duration<double, std::nano>(t2 - t1).count() / dit;
+        if (ref_fn) {
+          t1 = std::chrono::steady_clock::now();
+          for (int64_t i = 0; i < dit; ++i)
+            ref_fn(theta.data(), (int)np, gr.data(), &lpr);
+          t2 = std::chrono::steady_clock::now();
+          r_ns[rep] =
+              std::chrono::duration<double, std::nano>(t2 - t1).count() / dit;
+        }
+        sinkd += gd[0] + lp + gr[0] + lpr;
+      }
+      std::sort(d_ns.begin(), d_ns.end());
+      std::sort(r_ns.begin(), r_ns.end());
+      if (ref_fn)
+        std::printf("BENCH_DIRECT iters=%lld direct_ns=%.1f "
+                    "direct_reps=[%.1f,%.1f,%.1f] ref_ns=%.1f "
+                    "ref_reps=[%.1f,%.1f,%.1f] direct/ref=%.3f sink=%.6g\n",
+                    (long long)dit, d_ns[1], d_ns[0], d_ns[1], d_ns[2],
+                    r_ns[1], r_ns[0], r_ns[1], r_ns[2], d_ns[1] / r_ns[1],
+                    sinkd);
+      else
+        std::printf("BENCH_DIRECT iters=%lld direct_ns=%.1f "
+                    "direct_reps=[%.1f,%.1f,%.1f] sink=%.6g\n",
+                    (long long)dit, d_ns[1], d_ns[0], d_ns[1], d_ns[2],
+                    sinkd);
     }
 
     if (profile) {
