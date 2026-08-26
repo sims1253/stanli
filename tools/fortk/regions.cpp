@@ -2875,7 +2875,10 @@ int main(int argc, char** argv) {
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
                  "[--sample W S [--seed N] [--chain-id C] "
-                 "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
+                 "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N] "
+                 "[--w-chop W] [--w-clip-k K] [--w-var-floor F] "
+                 "[--w-shrink-kappa K] [--w-smooth S] [--w-batch N] "
+                 "[--w-decay D]] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -2895,6 +2898,11 @@ int main(int argc, char** argv) {
   // can share ONE pf run's draws, as the registered protocol requires.
   std::string sample_init = "u";
   uint32_t sample_pf_seed = 0;  // 0 = follow --seed
+  // F-11.2 walnuts adaptation knobs (all default to stock; see
+  // WalnutsConfig). Only consumed when --sampler walnuts.
+  int w_chop = 0, w_batch = 1;
+  double w_clip_k = 0.0, w_var_floor = 0.0, w_shrink_kappa = 0.0, w_smooth = 0.0;
+  double w_decay = 0.5, w_accept = 0.8;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -2925,6 +2933,16 @@ int main(int argc, char** argv) {
         reject("unknown init " + sample_init);
     } else if (a == "--pf-seed" && i + 1 < argc)
       sample_pf_seed = (uint32_t)std::stoul(argv[++i]);
+    // F-11.2 plumbing (pre-registered): walnuts mass-estimator and
+    // step-loop knobs, mapped onto WalnutsConfig. Defaults = stock.
+    else if (a == "--w-chop" && i + 1 < argc) w_chop = std::stoi(argv[++i]);
+    else if (a == "--w-clip-k" && i + 1 < argc) w_clip_k = std::stod(argv[++i]);
+    else if (a == "--w-var-floor" && i + 1 < argc) w_var_floor = std::stod(argv[++i]);
+    else if (a == "--w-shrink-kappa" && i + 1 < argc) w_shrink_kappa = std::stod(argv[++i]);
+    else if (a == "--w-smooth" && i + 1 < argc) w_smooth = std::stod(argv[++i]);
+    else if (a == "--w-batch" && i + 1 < argc) w_batch = std::stoi(argv[++i]);
+    else if (a == "--w-decay" && i + 1 < argc) w_decay = std::stod(argv[++i]);
+    else if (a == "--w-accept" && i + 1 < argc) w_accept = std::stod(argv[++i]);
     else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3674,6 +3692,15 @@ int main(int argc, char** argv) {
       cfgw.samples = sample_s;
       cfgw.max_depth = 10;
       if (!pf_init.empty()) cfgw.init = pf_init.data();  // F-9 pf init
+      // F-11.2 adaptation knobs (defaults = stock, see WalnutsConfig).
+      cfgw.mass_window = w_chop;
+      cfgw.mass_score_clip_k = w_clip_k;
+      cfgw.mass_var_floor = w_var_floor;
+      cfgw.mass_shrink_kappa = w_shrink_kappa;
+      cfgw.mass_additive_smoothing = w_smooth;
+      cfgw.step_batch_stride = w_batch;
+      cfgw.step_learn_rate_decay = w_decay;
+      cfgw.step_accept_rate_target = w_accept;
       stanli::SamplerStats stw;
       const double tw0 = now_s();
       auto dw = stanli::run_walnuts(ex1, cfgw, &stw);
@@ -3683,6 +3710,12 @@ int main(int argc, char** argv) {
       std::printf("SAMPLE sampler=walnuts seed=%u warmup=%d samples=%d "
                   "draws=%zu divergences=%d(n/a-NaN)\n",
                   cfgw.seed, sample_w, sample_s, dw.size(), divw);
+      std::printf("SAMPLE_W_ADAPT walnuts chop=%d clip_k=%g var_floor=%g "
+                  "shrink_kappa=%g smooth=%g batch=%d decay=%g accept=%g\n",
+                  cfgw.mass_window, cfgw.mass_score_clip_k,
+                  cfgw.mass_var_floor, cfgw.mass_shrink_kappa,
+                  cfgw.mass_additive_smoothing, cfgw.step_batch_stride,
+                  cfgw.step_learn_rate_decay, cfgw.step_accept_rate_target);
       std::printf("SAMPLE_WALL sampler=walnuts seed=%u chain_id=%d "
                   "exec1_s=%.6f exec0_s=nan\n",
                   cfgw.seed, cfgw.chain_id, tw1);
@@ -3698,7 +3731,15 @@ int main(int argc, char** argv) {
         f << "# fortk_t1r F-8 plumbing sampler=walnuts seed=" << cfgw.seed
           << " chain_id=" << cfgw.chain_id << " warmup=" << sample_w
           << " samples=" << sample_s
-          << " fused=ex1" << (sample_init == "pf" ? " init=pf" : "") << "\n";
+          << " fused=ex1" << (sample_init == "pf" ? " init=pf" : "")
+          << " f112(chop=" << cfgw.mass_window
+          << ",clip_k=" << cfgw.mass_score_clip_k
+          << ",floor=" << cfgw.mass_var_floor
+          << ",kappa=" << cfgw.mass_shrink_kappa
+          << ",smooth=" << cfgw.mass_additive_smoothing
+          << ",batch=" << cfgw.step_batch_stride
+          << ",decay=" << cfgw.step_learn_rate_decay << ")"
+          << "\n";
         f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
              "divergent__,energy__";
         for (const auto& n : names) f << "," << n;

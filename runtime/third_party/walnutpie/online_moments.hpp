@@ -217,6 +217,19 @@ class OnlineMoments {
   const Eigen::VectorXd& mean() const noexcept { return mean_; }
 
   /**
+   * @brief Return the accumulated weight of all observations.
+   *
+   * With unit observation weights and discount factors applied to the
+   * accumulated history before each observation, this is the natural
+   * effective-sample-size proxy for the current estimates (an upper
+   * bound on the Kish effective sample size, exact when there is no
+   * discounting).
+   *
+   * @return The accumulated weight.
+   */
+  double weight() const noexcept { return weight_; }
+
+  /**
    * @brief Return the maximum likelihood estimate of the variance, or
    * a vector of 1 values if there have been no observations.
    *
