@@ -556,6 +556,60 @@ class WarmupConfig {
   double mass_additive_smoothing() const { return mass_additive_smoothing_; }
 
   /**
+   * @brief Return the window length for mass-matrix window chopping.
+   *
+   * Zero disables chopping (the default): the moment estimators
+   * discount their history forever, per the original design. A
+   * positive value W chops the history every W observations
+   * (Fisher-HMC discipline, arXiv 2603.18845): the estimators are
+   * re-seeded at their current estimate with weight
+   * `mass_init_count`, so each window's estimate is built from
+   * post-window samples rather than discounted stale draws.
+   *
+   * @return The mass estimation window length (0 = off).
+   */
+  std::size_t mass_window() const { return mass_window_; }
+
+  /**
+   * @brief Return the Winsorization scale multiplier for scores.
+   *
+   * Zero disables clipping (the default). A positive value k clips
+   * each observed score coordinate to the running mean plus or minus
+   * k running standard deviations before its second moments are
+   * accumulated, bounding the influence of rare giant scores on
+   * Var_score (the early-drift degeneracy where a handful of huge
+   * gradients collapse the inverse mass estimate).
+   *
+   * @return The score Winsorization multiplier (0 = off).
+   */
+  double mass_score_clip_k() const { return mass_score_clip_k_; }
+
+  /**
+   * @brief Return the floor for the variance estimates.
+   *
+   * Zero disables flooring (the default). A positive value floors
+   * both the draw and the score variance estimates elementwise,
+   * guarding the sqrt(Var_draw / Var_score) ratio against a
+   * collapsed (near-zero) variance self-locking the estimator.
+   *
+   * @return The variance floor (0 = off).
+   */
+  double mass_var_floor() const { return mass_var_floor_; }
+
+  /**
+   * @brief Return the shrinkage weight for the mass variances.
+   *
+   * Zero disables shrinkage (the default). A positive value kappa
+   * shrinks each variance estimate toward its re-seed value with
+   * weight n_eff / (n_eff + kappa), where n_eff is the estimator's
+   * accumulated weight -- the diagonal analogue of Stan's
+   * regularized window variance (var_adaptation.hpp, n/(n+5)).
+   *
+   * @return The shrinkage kappa (0 = off).
+   */
+  double mass_shrink_kappa() const { return mass_shrink_kappa_; }
+
+  /**
    * @brief Return the target number of macro steps.
    *
    * @return The target number of macro steps.
@@ -605,6 +659,20 @@ class WarmupConfig {
   double step_learn_rate_decay() const { return step_learn_rate_decay_; }
 
   /**
+   * @brief Return the stride for step-size observation batching.
+   *
+   * One (the default) updates the Adam step-size optimizer on every
+   * acceptance observation, the original behavior. A value N greater
+   * than one feeds the optimizer the mean of every N observations
+   * instead, restoring the per-update noise level the optimizer was
+   * calibrated for when a single iteration produces many correlated
+   * acceptance statistics (one per macro step).
+   *
+   * @return The step-size observation batching stride.
+   */
+  std::size_t step_batch_stride() const { return step_batch_stride_; }
+
+  /**
    * @brief Return the stride for publishing updates for convergence monitoring.
    *
    * @return The stride for publishing updates for convergence monitoring.
@@ -628,7 +696,15 @@ class WarmupConfig {
   double step_size_converge_tol_ = 0.1;
   double mass_converge_tol_ = 1.0;
   double mass_init_count_ = 4.0;
-  double mass_additive_smoothing_ = 1e-5;
+  // WIRED (F-11.2): consumed by MassEstimator::inv_mass_estimate as
+  // var <- (1 - s) var + s. Upstream this field existed with value 1e-5
+  // but was never read anywhere (dead configuration); the default here
+  // is 0 = off so the wired knob is inert by default.
+  double mass_additive_smoothing_ = 0.0;
+  std::size_t mass_window_ = 0;
+  double mass_score_clip_k_ = 0.0;
+  double mass_var_floor_ = 0.0;
+  double mass_shrink_kappa_ = 0.0;
   double max_macro_steps_target_ = 15.0;
   double step_accept_rate_target_ = 0.8;
   double step_learning_rate_ = 0.05;
@@ -636,6 +712,7 @@ class WarmupConfig {
   double step_sq_gradient_decay_ = 0.9;
   double step_stabilization_ = 1e-4;
   double step_learn_rate_decay_ = 0.5;
+  std::size_t step_batch_stride_ = 1;
   std::size_t publish_stride_ = 5;
   std::size_t yield_period_ = 32;
 };
@@ -707,13 +784,67 @@ class WarmupConfigBuilder {
   /**
    * @brief Set the mass matrix estimator additive smoothing.
    *
+   * Zero (the default) disables smoothing; the variance estimates are
+   * used as-is. A positive value s applies var <- (1 - s) var + s.
+   *
    * @param[in] v The mass matrix estimator additive smoothing.
    * @return This builder for chaining.
-   * @throw std::invalid_argument If the smoothing is not finite and positive.
+   * @throw std::invalid_argument If the smoothing is negative.
    */
   WarmupConfigBuilder& mass_additive_smoothing(double v) {
-    detail::validate_finite_positive(v, "mass_additive_smoothing");
+    detail::validate_nonnegative(v, "mass_additive_smoothing");
     cfg_.mass_additive_smoothing_ = v;
+    return *this;
+  }
+
+  /**
+   * @brief Set the mass estimation window length (0 disables chopping).
+   *
+   * @param[in] v The window length in observations.
+   * @return This builder for chaining.
+   * @throw std::invalid_argument If the window is negative.
+   */
+  WarmupConfigBuilder& mass_window(std::size_t v) {
+    cfg_.mass_window_ = v;
+    return *this;
+  }
+
+  /**
+   * @brief Set the score Winsorization multiplier (0 disables clipping).
+   *
+   * @param[in] v The multiplier on the running score standard deviation.
+   * @return This builder for chaining.
+   * @throw std::invalid_argument If the multiplier is negative.
+   */
+  WarmupConfigBuilder& mass_score_clip_k(double v) {
+    detail::validate_nonnegative(v, "mass_score_clip_k");
+    cfg_.mass_score_clip_k_ = v;
+    return *this;
+  }
+
+  /**
+   * @brief Set the variance floor (0 disables flooring).
+   *
+   * @param[in] v The variance floor.
+   * @return This builder for chaining.
+   * @throw std::invalid_argument If the floor is negative.
+   */
+  WarmupConfigBuilder& mass_var_floor(double v) {
+    detail::validate_nonnegative(v, "mass_var_floor");
+    cfg_.mass_var_floor_ = v;
+    return *this;
+  }
+
+  /**
+   * @brief Set the shrinkage kappa toward the re-seed variance (0 = off).
+   *
+   * @param[in] v The shrinkage kappa.
+   * @return This builder for chaining.
+   * @throw std::invalid_argument If the kappa is negative.
+   */
+  WarmupConfigBuilder& mass_shrink_kappa(double v) {
+    detail::validate_nonnegative(v, "mass_shrink_kappa");
+    cfg_.mass_shrink_kappa_ = v;
     return *this;
   }
 
@@ -811,6 +942,20 @@ class WarmupConfigBuilder {
   }
 
   /**
+   * @brief Set the observation batching stride for the step-size
+   * optimizer (1 = every observation, the original behavior).
+   *
+   * @param[in] v The batching stride.
+   * @return This builder for chaining.
+   * @throw std::invalid_argument If the stride is not positive.
+   */
+  WarmupConfigBuilder& step_batch_stride(std::size_t v) {
+    detail::validate_positive(v, "step_batch_stride");
+    cfg_.step_batch_stride_ = v;
+    return *this;
+  }
+
+  /**
    * @brief Set the stride between publishing statistics for convergence
    * monitoring.
    *
@@ -866,6 +1011,10 @@ inline std::ostream& operator<<(std::ostream& out, const WarmupConfig& cfg) {
       << "  mass_init_count          = " << cfg.mass_init_count() << "\n"
       << "  mass_additive_smoothing  = " << cfg.mass_additive_smoothing()
       << "\n"
+      << "  mass_window              = " << cfg.mass_window() << "\n"
+      << "  mass_score_clip_k        = " << cfg.mass_score_clip_k() << "\n"
+      << "  mass_var_floor           = " << cfg.mass_var_floor() << "\n"
+      << "  mass_shrink_kappa        = " << cfg.mass_shrink_kappa() << "\n"
       << "  max_macro_steps_target   = " << cfg.max_macro_steps_target() << "\n"
       << "  step_accept_rate_target  = " << cfg.step_accept_rate_target()
       << "\n"

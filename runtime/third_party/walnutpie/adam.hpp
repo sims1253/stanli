@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 
 namespace walnutpie::detail {
 
@@ -44,10 +45,16 @@ class Adam {
    * @param[in] sq_gradient_decay The squared gradient decay rate.
    * @param[in] stabilization The estimation stabilization parameter.
    * @param[in] learn_rate_decay The decay exponent for iterations.
+   * @param[in] batch_stride The number of acceptance observations to
+   * average into each update (1 updates on every observation, the
+   * original behavior; N > 1 feeds the optimizer the mean of every N
+   * observations, restoring the per-update noise level the optimizer
+   * was calibrated for when one iteration produces many correlated
+   * observations).
    */
   Adam(double step_size_init, double accept_rate_target, double learning_rate,
        double gradient_decay, double sq_gradient_decay, double stabilization,
-       double learn_rate_decay)
+       double learn_rate_decay, std::size_t batch_stride = 1)
       : theta_(std::log(step_size_init)),
         m_(0),
         v_(0),
@@ -59,15 +66,51 @@ class Adam {
         gradient_decay_(gradient_decay),
         sq_gradient_decay_(sq_gradient_decay),
         stabilization_(stabilization),
-        learn_rate_decay_(learn_rate_decay) {}
+        learn_rate_decay_(learn_rate_decay),
+        batch_stride_(batch_stride),
+        batch_sum_(0),
+        batch_count_(0) {}
 
   /**
    * Observe an acceptance probability in (0, 1).
+   *
+   * With the default batch stride of 1, every observation updates the
+   * optimizer immediately. With a stride of N, observations are
+   * accumulated and the optimizer is updated once per N observations
+   * on their mean.
    *
    * @param[in] alpha The acceptance probability.
    * @pre alpha > 0 && alpha < 1
    */
   void operator()(double alpha) noexcept {
+    if (batch_stride_ <= 1) {
+      update(alpha);
+      return;
+    }
+    batch_sum_ += alpha;
+    if (++batch_count_ < batch_stride_) {
+      return;
+    }
+    update(batch_sum_ / static_cast<double>(batch_count_));
+    batch_sum_ = 0.0;
+    batch_count_ = 0;
+  }
+
+  /**
+   * Return the step size estimate.
+   *
+   * @return The step size.
+   */
+  double step_size() const noexcept { return std::exp(theta_); }
+
+ private:
+  /**
+   * Apply one optimizer update for the specified acceptance
+   * probability. This is the original per-observation update.
+   *
+   * @param[in] alpha The acceptance probability.
+   */
+  void update(double alpha) noexcept {
     ++t_;
     gradient_decay_pow_ *= gradient_decay_;
     sq_gradient_decay_pow_ *= sq_gradient_decay_;
@@ -85,14 +128,6 @@ class Adam {
     theta_ -= decayed_learn_rate * m_hat / denom;
   }
 
-  /**
-   * Return the step size estimate.
-   *
-   * @return The step size.
-   */
-  double step_size() const noexcept { return std::exp(theta_); }
-
- private:
   double theta_;
   double m_;
   double v_;
@@ -106,6 +141,15 @@ class Adam {
   const double sq_gradient_decay_;  // Adam: beta2
   const double stabilization_;      // Adam: epsilon
   const double learn_rate_decay_;
+
+  /** Number of observations averaged per optimizer update (1 = off). */
+  const std::size_t batch_stride_;
+
+  /** Accumulator for the pending batch of acceptance observations. */
+  double batch_sum_;
+
+  /** Number of observations in the pending batch. */
+  std::size_t batch_count_;
 };
 
 }  // namespace walnutpie::detail
