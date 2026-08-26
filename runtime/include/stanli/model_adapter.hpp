@@ -14,6 +14,8 @@
 
 #include <stan/math.hpp>
 
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <ostream>
@@ -41,7 +43,14 @@ struct WriteArray {
 class ExecutorModel {
  public:
   explicit ExecutorModel(Executor& ex, const WriteArray* wa = nullptr)
-      : ex_(&ex), grad_(static_cast<size_t>(ex.n_params())), wa_(wa) {}
+      : ex_(&ex),
+        grad_(static_cast<size_t>(ex.n_params())),
+        theta_(static_cast<size_t>(ex.n_params()), 0.0),
+        cache_theta_(static_cast<size_t>(ex.n_params()), 0.0),
+        wa_(wa) {
+    const char* off = std::getenv("STANLI_ENDPOINT_CACHE");
+    cache_on_ = off == nullptr || std::strcmp(off, "0") != 0;
+  }
 
   size_t num_params_r() const { return static_cast<size_t>(ex_->n_params()); }
 
@@ -58,15 +67,40 @@ class ExecutorModel {
     } else {
       static_assert(std::is_same_v<T, stan::math::var>,
                     "adapter supports double and var");
-      for (int64_t i = 0; i < n; ++i) ex_->params_data()[i] = q(i).val();
+      // fortk F-10 (W-20): 1-entry cache keyed on theta byte-identity.
+      // A sampler transition that re-asks for the position its previous
+      // transition already evaluated gets the SAME cached value and
+      // gradient doubles -- the executor is deterministic, so those are
+      // bit-for-bit what the skipped call would have produced, and the
+      // downstream arithmetic cannot tell the difference. Hits skip
+      // ex_->gradient() (dropping n_grad_evals) and are counted on the
+      // executor. STANLI_ENDPOINT_CACHE=0 restores the uncached path.
+      for (int64_t i = 0; i < n; ++i)
+        theta_[(size_t)i] = q(i).val();
+      if (cache_on_ && cache_valid_
+          && std::memcmp(theta_.data(), cache_theta_.data(),
+                         sizeof(double) * (size_t)n)
+                 == 0) {
+        ex_->note_endpoint_cache_hit();
+        std::vector<stan::math::var> ops(q.data(), q.data() + n);
+        return stan::math::precomputed_gradients(cache_value_, ops, grad_);
+      }
+      for (int64_t i = 0; i < n; ++i) ex_->params_data()[i] = theta_[(size_t)i];
       double value;
       try {
         value = ex_->gradient(grad_.data());
       } catch (const std::exception&) {
         // Rejected point (domain error in a kernel): -inf with no gradient,
-        // which the sampler treats as a divergence.
+        // which the sampler treats as a divergence. Not cached: the
+        // deterministic executor makes re-asking the same throwing theta
+        // throw again, so serving it from the cache would need a gradient
+        // this path deliberately does not have.
         return T(-std::numeric_limits<double>::infinity());
       }
+      cache_valid_ = true;
+      cache_value_ = value;
+      std::memcpy(cache_theta_.data(), theta_.data(),
+                  sizeof(double) * (size_t)n);
       std::vector<stan::math::var> ops(q.data(), q.data() + n);
       return stan::math::precomputed_gradients(value, ops, grad_);
     }
@@ -174,6 +208,15 @@ class ExecutorModel {
  private:
   Executor* ex_;
   mutable std::vector<double> grad_;
+  // fortk F-10 (W-20) endpoint cache: theta_ is the per-call scratch the
+  // key comparison copies into; cache_theta_/cache_value_ hold the last
+  // successful evaluation (grad_ itself is its gradient half -- it is
+  // only ever written by gradient() and read by precomputed_gradients).
+  mutable std::vector<double> theta_;
+  mutable std::vector<double> cache_theta_;
+  mutable double cache_value_ = 0.0;
+  mutable bool cache_valid_ = false;
+  bool cache_on_ = true;
   const WriteArray* wa_ = nullptr;
 };
 
