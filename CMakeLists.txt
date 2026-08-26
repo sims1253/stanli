@@ -516,6 +516,13 @@ target_link_libraries(dump_ops PRIVATE stanli)
 add_executable(dump_islands tools/dump_islands.cpp tests/tbb_stub.cpp)
 target_link_libraries(dump_islands PRIVATE stanli)
 
+# fortk T1 emitter (F-3 prototype): consumes compile_model()'s post-pass
+# Graph, emits one fused C99 forward+reverse sweep, compiles it with clang,
+# verifies against the Executor (T0 oracle) and benches kernel-only.
+# Additive lane tool; see the apin workspace logs/fortk-f3.md.
+add_executable(fortk_t1 tools/fortk/emit.cpp tests/tbb_stub.cpp)
+target_link_libraries(fortk_t1 PRIVATE stanli)
+
 # Installable: the native sampler, the parity checker, the shared
 # library the language bindings load, and the headers a C++ caller
 # needs. `cmake --install build-rel --prefix ...` is the whole story;
