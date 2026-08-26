@@ -546,6 +546,19 @@ target_link_libraries(dump_islands PRIVATE stanli)
 # Additive lane tool; see the apin workspace logs/fortk-f3.md.
 add_executable(fortk_t1 tools/fortk/emit.cpp tests/tbb_stub.cpp)
 target_link_libraries(fortk_t1 PRIVATE stanli)
+find_program(FORTK_CLANG clang)
+if(FORTK_CLANG)
+  # glmy is a single normal_id_glm op with a PARAMETER outcome: exercises
+  # the GLM forward, the y-active partial, and propto handling. Gate is the
+  # same 1e-9 Executor-parity check the lane runs on the target models.
+  add_test(NAME fortk_t1_smoke
+           COMMAND fortk_t1 tests/fixtures/glmy.tmir.sexp
+                   tests/fixtures/glmy.json ${CMAKE_BINARY_DIR}/fortk_smoke
+                   --no-bench
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(fortk_t1_smoke PROPERTIES
+    PASS_REGULAR_EXPRESSION "GATE_CORRECTNESS=PASS")
+endif()
 
 # Installable: the native sampler, the parity checker, the shared
 # library the language bindings load, and the headers a C++ caller
