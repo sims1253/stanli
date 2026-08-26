@@ -184,9 +184,22 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   // inputs its API asks the caller for -- the starting position and the
   // starting step -- are chosen more carefully above.
   const walnutpie::InitChainConfig init_cfg(step0, q, Eigen::VectorXd::Ones(n));
+  // Warmup stays walnutpie's algorithm: the inputs its API asks the
+  // caller for are the starting position, the starting step, and (since
+  // F-11.2) the adaptation knobs. All defaults are the vendored ones,
+  // so an untouched WalnutsConfig is bit-identical to the pre-F-11.2
+  // behavior.
   const walnutpie::WarmupConfig warmup_cfg =
       walnutpie::WarmupConfigBuilder{}
           .min_max_iter((size_t)cfg.warmup, (size_t)cfg.warmup)
+          .mass_window((size_t)cfg.mass_window)
+          .mass_score_clip_k(cfg.mass_score_clip_k)
+          .mass_var_floor(cfg.mass_var_floor)
+          .mass_shrink_kappa(cfg.mass_shrink_kappa)
+          .mass_additive_smoothing(cfg.mass_additive_smoothing)
+          .step_batch_stride((size_t)cfg.step_batch_stride)
+          .step_learn_rate_decay(cfg.step_learn_rate_decay)
+          .step_accept_rate_target(cfg.step_accept_rate_target)
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
