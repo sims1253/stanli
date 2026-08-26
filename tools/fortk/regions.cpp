@@ -2861,7 +2861,7 @@ int main(int argc, char** argv) {
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
                  "[--sample W S [--seed N] [--chain-id C] "
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
-                 "[--census W S] "
+                 "[--census W S] [--fits N [--chains C]] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -2874,6 +2874,12 @@ int main(int argc, char** argv) {
   int sample_w = 0, sample_s = 0, census_w = 0, census_s = 0;
   uint32_t sample_seed = 20260826u;
   int sample_chain = 1;
+  // F-14 (batch-throughput arm d): --fits N runs N independent fits
+  // in-process after the ONE model+emit+dlopen above (fit i seeded
+  // --seed + i). 0 = off, which is the only default: without the flag
+  // this tool's behavior is byte-identical to before.
+  int sample_fits = 0;
+  int fits_chains = 4;
   std::string sample_sampler = "nuts";
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
@@ -2914,6 +2920,11 @@ int main(int argc, char** argv) {
         reject("unknown init " + sample_init);
     } else if (a == "--pf-seed" && i + 1 < argc)
       sample_pf_seed = (uint32_t)std::stoul(argv[++i]);
+    // F-14 plumbing: --fits requires --sample (the W S shape is the fit
+    // shape); --chains selects the per-fit chain count (default 4, the
+    // R-hat convention).
+    else if (a == "--fits" && i + 1 < argc) sample_fits = std::stoi(argv[++i]);
+    else if (a == "--chains" && i + 1 < argc) fits_chains = std::stoi(argv[++i]);
     else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3609,7 +3620,57 @@ int main(int argc, char** argv) {
   }
 
   // ---- gate (c): sampling smoke ----
-  if (sample_w > 0 && sample_s > 0) {
+  if (sample_fits > 0) {
+    // F-14 arm (d): the simulation-study workload. Everything above
+    // (stanc, lower, carve, emit, clang, dlopen, executors) happened ONCE;
+    // this loop is N independent fits sharing it. Fit i = fits_chains
+    // chains x (sample_w warmup + sample_s draws), seed --seed + i, chains
+    // numbered 1..fits_chains (create_rng(seed, id), CmdStan's
+    // convention), run on fits_chains threads where the build allows —
+    // the same shape arms (a)/(b) of the campaign give 4 chains in
+    // parallel. Draws stay in memory (the python binding's Fit shape);
+    // no CSV, no unfused comparison, no statistical fallback — those are
+    // the diagnostic path's costs, not a fit's.
+    if (sample_w <= 0 || sample_s <= 0)
+      reject("--fits needs --sample W S");
+    if (fits_chains < 1) fits_chains = 1;
+    auto clones = stanli::clone_executors(ex1, fits_chains - 1);
+    std::vector<stanli::Executor*> fexecs{&ex1};
+    for (auto& c : clones) fexecs.push_back(c.get());
+    const int fnth = stanli::thread_safe_build() ? fits_chains : 1;
+    std::vector<double> fit_walls((size_t)sample_fits, 0.0);
+    double sink = 0;
+    for (int i = 0; i < sample_fits; ++i) {
+      stanli::NutsConfig fcfg;
+      fcfg.seed = sample_seed + (uint32_t)i;
+      fcfg.chain_id = 1;
+      fcfg.warmup = sample_w;
+      fcfg.samples = sample_s;
+      fcfg.max_depth = 10;
+      const double tf0 = now_s();
+      auto res = stanli::run_nuts_chains(fexecs, fcfg, fnth);
+      fit_walls[(size_t)i] = now_s() - tf0;
+      for (const auto& r : res) {
+        if (!r.error.empty())
+          reject("fit " + std::to_string(i) + " chain failed: " + r.error);
+        if (!r.draws.empty()) sink += r.draws[0][0];
+      }
+      std::printf("FIT i=%d seed=%u chains=%d draws=%zu wall_s=%.6f\n",
+                  i, fcfg.seed, fits_chains,
+                  res.empty() ? 0 : res[0].draws.size(),
+                  fit_walls[(size_t)i]);
+    }
+    std::sort(fit_walls.begin(), fit_walls.end());
+    double total = 0;
+    for (double w : fit_walls) total += w;
+    std::printf("FITS_SUMMARY n=%d chains=%d warmup=%d samples=%d "
+                "threads=%d total_sample_s=%.6f med_fit_s=%.6f "
+                "min_fit_s=%.6f max_fit_s=%.6f fits_per_hour=%.1f "
+                "sink=%.6g\n",
+                sample_fits, fits_chains, sample_w, sample_s, fnth, total,
+                fit_walls[fit_walls.size() / 2], fit_walls.front(),
+                fit_walls.back(), 3600.0 * sample_fits / total, sink);
+  } else if (sample_w > 0 && sample_s > 0) {
     // F-9: --init pf — the walnutpie lane's Pathfinder-init protocol
     // (harness/run_pathfinder.py), in-tool: ONE multi-path pathfinder
     // (num_paths=4, CmdStan defaults) over the FUSED executor, PSIS-
