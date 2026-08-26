@@ -763,6 +763,60 @@ int64_t eigvals_scratch(const Op& op, const Slot*) {
 
 int64_t eigvecs_scratch(const Op& op, const Slot*) { return op.idata[0]; }
 
+// ---- fused symmetric eigendecomposition (stanc3 eigh fusion) -----------
+// idata = {n}. One SelfAdjointEigenSolver where the two-call idiom ran two:
+// eigenvectors to out, eigenvalues to out2. No scratch is needed -- the
+// backward rereads the vectors from out and the values from out2 exactly
+// the way eigvecs_bwd rereads its own outputs.
+//
+// Bit-identity with the stock pair (F-13.2): the stock EIGENVECTORS_SYM and
+// EIGENVALUES_SYM ops each run the same deterministic solver on the same
+// input slot, so their vectors/values agree bit for bit with this single
+// run's. The two stock backwards fire back to back in the reverse sweep
+// (adjacent statements) and accumulate into the same zero-initialized
+// operand adjoint cells; this kernel makes the same two contributions with
+// the same Eigen expressions in the same order (values pullback first --
+// the later stock op in the dominant Q-then-R source order), so every
+// rounding point coincides. The order inside the pair could be swapped
+// without moving a bit: IEEE addition is commutative and the cells start
+// at zero (0 + c = c exactly), so fl(fl(0+c1)+c2) = fl(c1+c2) either way --
+// the same identity that makes math's single-callback
+// `adj += (value_adj + vector_adj)` equal to the two-callback form.
+//
+// values_only() may not shortcut: the eigenvectors are a real program
+// output here, not a backward-only workspace, so the full solver runs on
+// every path (the stock EIGENVECTORS_SYM op behaves the same way).
+void eighsym_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  if (n == 0) return;
+  MatD a = CMapM(ctx.in[0].data, n, n);
+  // stan/math/rev/fun/eigendecompose_sym.hpp's own check spelling.
+  stan::math::check_symmetric("eigendecompose_sym", "m", a);
+  Eigen::SelfAdjointEigenSolver<MatD> solver(a);
+  MapM(ctx.out.data, n, n) = solver.eigenvectors();
+  Eigen::Map<VecD>(ctx.out2.data, n) = solver.eigenvalues();
+}
+void eighsym_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t n = ctx.idata[0];
+  if (n == 0) return;
+  CMapM eigenvecs(ctx.out.data, n, n);
+  CMapV eigenvals(ctx.out2.data, n);
+  // Contribution 1, transcribed from eigvals_bwd (the values pullback).
+  CMapV eigenvals_adj(ctx.out2_adj_vec.data, n);
+  MapM(ctx.in_adj[0].data, n, n) +=
+      eigenvecs * eigenvals_adj.asDiagonal() * eigenvecs.transpose();
+  // Contribution 2, transcribed from eigvecs_bwd (the vectors pullback).
+  CMapM eigenvecs_adj(ctx.out_adj_vec.data, n, n);
+  Eigen::MatrixXd f = (1 / (eigenvals.rowwise().replicate(n).transpose() -
+                            eigenvals.rowwise().replicate(n))
+                               .array());
+  f.diagonal().setZero();
+  MapM(ctx.in_adj[0].data, n, n) +=
+      eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
+      eigenvecs.transpose();
+}
+
 // ---- tail densities: one nested var tape, no hand-written derivative ----
 // Everything below binds EVERY argument as var, calls the unmodified
 // stan-math template, grads, and scatters the adjoints back. Two
@@ -1180,6 +1234,7 @@ void register_matrix_kernels() {
                   Kernel{eigvals_fwd, eigvals_bwd, eigvals_scratch});
   register_kernel(OP_EIGENVECTORS_SYM,
                   Kernel{eigvecs_fwd, eigvecs_bwd, eigvecs_scratch});
+  register_kernel(OP_EIGENDECOMPOSE_SYM, Kernel{eighsym_fwd, eighsym_bwd, nullptr});
   register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr});
   register_kernel(OP_LKJ_CORR_CHOL_LPDF, Kernel{lkj_fwd, lkj_bwd, nullptr});
   register_kernel(OP_LKJ_CORR_LPDF, Kernel{lkjc_fwd, lkjc_bwd, nullptr});
