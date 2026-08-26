@@ -2862,6 +2862,7 @@ int main(int argc, char** argv) {
                  "[--sample W S [--seed N] [--chain-id C] "
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
+                 "[--delta D] [--max-depth N] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -2874,6 +2875,11 @@ int main(int argc, char** argv) {
   int sample_w = 0, sample_s = 0, census_w = 0, census_s = 0;
   uint32_t sample_seed = 20260826u;
   int sample_chain = 1;
+  // F-16 (pre-registered, Design-3 sweep plumbing): NUTS target-acceptance
+  // (delta) and tree-depth cap exposed on the CLI. Defaults are NutsConfig's
+  // own (0.8 / 10), i.e. without the flags the behavior is byte-identical.
+  double sample_delta = 0.8;
+  int sample_max_depth = 10;
   // F-14 (batch-throughput arm d): --fits N runs N independent fits
   // in-process after the ONE model+emit+dlopen above (fit i seeded
   // --seed + i). 0 = off, which is the only default: without the flag
@@ -2908,6 +2914,10 @@ int main(int argc, char** argv) {
     // behavior exactly (seed 20260826, chain 1, nuts).
     else if (a == "--seed" && i + 1 < argc) sample_seed = (uint32_t)std::stoul(argv[++i]);
     else if (a == "--chain-id" && i + 1 < argc) sample_chain = std::stoi(argv[++i]);
+    // F-16 plumbing (pre-registered): delta/depth sweep. Consumed by the
+    // nuts arm (delta + max_depth) and the walnuts arm (max_depth).
+    else if (a == "--delta" && i + 1 < argc) sample_delta = std::stod(argv[++i]);
+    else if (a == "--max-depth" && i + 1 < argc) sample_max_depth = std::stoi(argv[++i]);
     else if (a == "--sampler" && i + 1 < argc) {
       sample_sampler = argv[++i];
       if (sample_sampler != "nuts" && sample_sampler != "walnuts")
@@ -3728,6 +3738,7 @@ int main(int argc, char** argv) {
       cfgw.warmup = sample_w;
       cfgw.samples = sample_s;
       cfgw.max_depth = 10;
+      if (sample_max_depth != 10) cfgw.max_depth = sample_max_depth;  // F-16
       if (!pf_init.empty()) cfgw.init = pf_init.data();  // F-9 pf init
       stanli::SamplerStats stw;
       const double tw0 = now_s();
@@ -3786,6 +3797,12 @@ int main(int argc, char** argv) {
     cfg.warmup = sample_w;
     cfg.samples = sample_s;
     cfg.max_depth = 10;
+    // F-16 sweep plumbing: only override when the flag was given, so the
+    // default path keeps its exact historical configuration.
+    if (sample_max_depth != 10) cfg.max_depth = sample_max_depth;
+    if (sample_delta != 0.8) cfg.delta = sample_delta;
+    std::printf("SAMPLE_ADAPT nuts delta=%g max_depth=%d\n", cfg.delta,
+                cfg.max_depth);
     if (!pf_init.empty()) cfg.init = pf_init.data();  // F-9 pf init
     stanli::SamplerStats st0, st1;
     std::vector<std::vector<double>> d0, d1;
