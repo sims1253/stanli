@@ -8,13 +8,17 @@
 #include <stan/callbacks/writer.hpp>
 #include <stan/io/array_var_context.hpp>
 #include <stan/io/empty_var_context.hpp>
+#include <stan/services/pathfinder/psis.hpp>
 #include <stan/services/pathfinder/single.hpp>
+#include <stan/services/util/create_rng.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+
+#include <boost/random/discrete_distribution.hpp>
 
 namespace stanli {
 
@@ -227,6 +231,80 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
     ratios[i] = out.lp[i] - out.lp_approx[i];
   out.khat = pareto_khat(std::move(ratios));
   return out;
+}
+
+// ---- multi-path -------------------------------------------------------------
+
+MultiPathfinderResult run_pathfinder_multi(Executor& ex,
+                                           const MultiPathfinderConfig& cfg) {
+  MultiPathfinderResult out;
+  out.khat = kNaN;
+  const auto start = std::chrono::steady_clock::now();
+  const auto finish = [&] {
+    out.elapsed_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+    return out;
+  };
+
+  // One pooled draw list and one pooled ratio list, path-major in path
+  // order — the layout multi.hpp assembles from its concurrent_vector
+  // after sorting by path index. run_pathfinder's per-path rows carry
+  // lp and lp_approx for every draw, which is exactly the per-draw
+  // lp_ratio multi's ReturnLpSamples branch collects.
+  std::vector<std::vector<double>> pooled;
+  std::vector<double> ratios;
+  for (int p = 0; p < cfg.num_paths; ++p) {
+    PathfinderConfig pc = cfg.base;
+    pc.chain_id = cfg.base.chain_id + p;  // multi.hpp: stride_id + iter
+    PathfinderResult r = run_pathfinder(ex, pc);
+    if (r.return_code != 0 || r.draws.empty()) {
+      if (!out.message.empty()) out.message += "; ";
+      out.message += "path " + std::to_string(p) + ": " + r.message;
+      continue;
+    }
+    for (size_t i = 0; i < r.draws.size(); ++i) {
+      pooled.push_back(std::move(r.draws[i]));
+      ratios.push_back(r.lp[i] - r.lp_approx[i]);
+    }
+    ++out.num_paths_ok;
+  }
+  if (out.num_paths_ok == 0 || ratios.empty()) {
+    out.return_code = 1;
+    if (out.message.empty()) out.message = "no pathfinder path succeeded";
+    return finish();
+  }
+
+  // PSIS over the pooled ratios, multi.hpp's shapes and tail length.
+  const Eigen::Index n = (Eigen::Index)ratios.size();
+  Eigen::Array<double, Eigen::Dynamic, 1> lp_ratios(n);
+  for (Eigen::Index i = 0; i < n; ++i) lp_ratios(i) = ratios[i];
+  const Eigen::Index tail_len =
+      std::min((Eigen::Index)(0.2 * (double)n),
+               (Eigen::Index)(3.0 * std::sqrt((double)n)));
+  stan::callbacks::logger logger;  // warnings are no-ops here, as documented
+  Eigen::Array<double, Eigen::Dynamic, 1> weight_vals =
+      stan::services::psis::psis_weights(lp_ratios, tail_len, logger);
+
+  // The resample: same generator multi uses, over the pooled weights.
+  stan::rng_t rng =
+      stan::services::util::create_rng(cfg.base.seed,
+                                       (unsigned int)cfg.base.chain_id);
+  using discrete_dist_t =
+      boost::random::discrete_distribution<Eigen::Index, double>;
+  boost::variate_generator<stan::rng_t&, discrete_dist_t> rand_psis_idx(
+      rng, discrete_dist_t(boost::iterator_range<double*>(
+               weight_vals.data(), weight_vals.data() + weight_vals.size())));
+  std::vector<Eigen::Index> idx((size_t)cfg.num_multi_draws);
+  for (int i = 0; i < cfg.num_multi_draws; ++i)
+    idx[(size_t)i] = rand_psis_idx();
+  // multi.hpp sorts the picked indices so one sweep writes them; order is
+  // irrelevant to a uniform pick but kept for stream fidelity.
+  std::sort(idx.begin(), idx.end());
+  out.draws.reserve(idx.size());
+  for (Eigen::Index i : idx) out.draws.push_back(pooled[(size_t)i]);
+  out.khat = pareto_khat(ratios);
+  return finish();
 }
 
 // Zhang & Stephens (2009), as the loo package implements it: a grid of

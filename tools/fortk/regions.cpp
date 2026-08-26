@@ -30,6 +30,7 @@
 // and the vendored stan-math prim sources -- raw reads only (F-3 lesson).
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/estimate.hpp>
 #include <stanli/graph.hpp>
 #include <stanli/nuts.hpp>
 #include <stanli/optable.hpp>
@@ -74,6 +75,19 @@ double now_s() {
   return std::chrono::duration<double>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+// The per-chain draw pick for --init pf: a deterministic uniform over the
+// PSIS-resampled pool keyed by (pf seed, sampler seed, chain id). The
+// protocol's reference (harness/run_pathfinder.py) seeds Python's
+// random.Random(f'{seed}-{c}') for the same purpose; Python's Mersenne
+// Twister from a string seed is not portable to C++, so splitmix64 over a
+// positional key is the stated substitute — same contract, different bits.
+uint64_t splitmix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
 }
 
 // ---------------------------------------------------------------------------
@@ -2846,8 +2860,8 @@ int main(int argc, char** argv) {
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
                  "[--sample W S [--seed N] [--chain-id C] "
-                 "[--sampler nuts|walnuts]] [--profile] [--inspect] "
-                 "[--skip-cache]\n");
+                 "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
+                 "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
   const std::string input = argv[1];
@@ -2860,6 +2874,12 @@ int main(int argc, char** argv) {
   uint32_t sample_seed = 20260826u;
   int sample_chain = 1;
   std::string sample_sampler = "nuts";
+  // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
+  // multi-path Pathfinder run over the fused executor; --pf-seed pins that
+  // run's seed separately so sibling chain processes (different --seed each)
+  // can share ONE pf run's draws, as the registered protocol requires.
+  std::string sample_init = "u";
+  uint32_t sample_pf_seed = 0;  // 0 = follow --seed
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -2882,7 +2902,15 @@ int main(int argc, char** argv) {
       sample_sampler = argv[++i];
       if (sample_sampler != "nuts" && sample_sampler != "walnuts")
         reject("unknown sampler " + sample_sampler);
-    } else reject("unknown arg " + a);
+    }
+    // F-9 plumbing (pre-registered): Pathfinder init for BOTH samplers.
+    else if (a == "--init" && i + 1 < argc) {
+      sample_init = argv[++i];
+      if (sample_init != "u" && sample_init != "pf")
+        reject("unknown init " + sample_init);
+    } else if (a == "--pf-seed" && i + 1 < argc)
+      sample_pf_seed = (uint32_t)std::stoul(argv[++i]);
+    else reject("unknown arg " + a);
   }
   if (name.empty()) {
     size_t q = input.find_last_of('/');
@@ -3573,6 +3601,53 @@ int main(int argc, char** argv) {
 
   // ---- gate (c): sampling smoke ----
   if (sample_w > 0 && sample_s > 0) {
+    // F-9: --init pf — the walnutpie lane's Pathfinder-init protocol
+    // (harness/run_pathfinder.py), in-tool: ONE multi-path pathfinder
+    // (num_paths=4, CmdStan defaults) over the FUSED executor, PSIS-
+    // resampled draws, and this chain starts from one draw picked by a
+    // (pf-seed, seed, chain-id)-keyed splitmix64 uniform. Sibling chain
+    // processes share the pf seed, so they share the same draws
+    // bit-for-bit and the per-(model,rep) cost is one pf run's worth of
+    // statistics; the pf wall is printed separately (PF_WALL) so campaign
+    // walls can count it per protocol. Without the flag none of this
+    // executes and init behavior is byte-identical to before.
+    std::vector<double> pf_init;
+    double pf_wall_s = 0.0;
+    if (sample_init == "pf") {
+      const double t0pf = now_s();
+      stanli::MultiPathfinderConfig mp;
+      mp.base.seed = sample_pf_seed ? sample_pf_seed : sample_seed;
+      mp.base.chain_id = 1;  // CmdStan's pathfinder id default (stride 1)
+      stanli::MultiPathfinderResult pr = stanli::run_pathfinder_multi(ex1, mp);
+      pf_wall_s = now_s() - t0pf;
+      if (pr.return_code != 0 || pr.draws.empty())
+        reject("pathfinder init failed: " + pr.message);
+      const uint64_t key =
+          splitmix64(((uint64_t)mp.base.seed << 32) ^
+                     ((uint64_t)sample_seed << 8) ^ (uint64_t)sample_chain);
+      const size_t pick = (size_t)(key % pr.draws.size());
+      pf_init = pr.draws[pick];
+      std::printf("PF_INIT pf_seed=%u num_paths=%d paths_ok=%d "
+                  "psis_draws=%zu khat=%.3f pick=%zu pf_s=%.6f%s%s\n",
+                  mp.base.seed, mp.num_paths, pr.num_paths_ok,
+                  pr.draws.size(), pr.khat, pick, pf_wall_s,
+                  pr.message.empty() ? "" : " errs=", pr.message.c_str());
+      std::printf("PF_WALL pf_s=%.6f\n", pf_wall_s);
+      // The resampled pool, for cross-chain identity checks and forensics.
+      {
+        const std::string path = outdir + "/pf_draws_seed" +
+                                 std::to_string(mp.base.seed) + ".csv";
+        std::ofstream f(path);
+        f << "# fortk_t1r F-9 pf-init: unconstrained PSIS draws, pf_seed="
+          << mp.base.seed << " paths=" << pr.num_paths_ok << "\n";
+        for (const auto& d : pr.draws) {
+          for (size_t k = 0; k < d.size(); ++k)
+            f << (k ? "," : "") << d[k];
+          f << "\n";
+        }
+        if (!f) reject("cannot write " + path);
+      }
+    }
     if (sample_sampler == "walnuts") {
       // F-8 arm D: WALNUTS on the fused executor (same path the F-4b census
       // drove: the runtime's run_walnuts over a region-rewritten graph).
@@ -3583,6 +3658,7 @@ int main(int argc, char** argv) {
       cfgw.warmup = sample_w;
       cfgw.samples = sample_s;
       cfgw.max_depth = 10;
+      if (!pf_init.empty()) cfgw.init = pf_init.data();  // F-9 pf init
       stanli::SamplerStats stw;
       const double tw0 = now_s();
       auto dw = stanli::run_walnuts(ex1, cfgw, &stw);
@@ -3606,7 +3682,8 @@ int main(int argc, char** argv) {
         std::ofstream f(path);
         f << "# fortk_t1r F-8 plumbing sampler=walnuts seed=" << cfgw.seed
           << " chain_id=" << cfgw.chain_id << " warmup=" << sample_w
-          << " samples=" << sample_s << " fused=ex1\n";
+          << " samples=" << sample_s
+          << " fused=ex1" << (sample_init == "pf" ? " init=pf" : "") << "\n";
         f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
              "divergent__,energy__";
         for (const auto& n : names) f << "," << n;
@@ -3639,6 +3716,7 @@ int main(int argc, char** argv) {
     cfg.warmup = sample_w;
     cfg.samples = sample_s;
     cfg.max_depth = 10;
+    if (!pf_init.empty()) cfg.init = pf_init.data();  // F-9 pf init
     stanli::SamplerStats st0, st1;
     std::vector<std::vector<double>> d0, d1;
     const double t_ex0_sample = [&] {
@@ -3742,7 +3820,8 @@ int main(int argc, char** argv) {
       std::ofstream f(path);
       f << "# fortk_t1r F-8 plumbing sampler=nuts seed=" << cfg.seed
         << " chain_id=" << cfg.chain_id << " warmup=" << sample_w
-        << " samples=" << sample_s << " fused=ex1\n";
+        << " samples=" << sample_s
+        << " fused=ex1" << (sample_init == "pf" ? " init=pf" : "") << "\n";
       f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
            "divergent__,energy__";
       for (const auto& n : names) f << "," << n;
