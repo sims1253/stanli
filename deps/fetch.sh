@@ -21,6 +21,24 @@ fetch() { # name url sha sparse-paths...
 fetch math https://github.com/stan-dev/math.git "$MATH_SHA" stan lib
 fetch stan https://github.com/stan-dev/stan.git "$STAN_SHA" src/stan
 
+# fortk F-10: carry the Phase-2a base_nuts scratch-hoist patch (apin
+# patches/stan-2a2-scratch-hoist-PLAN.md, adapted to c96d0411) on top of
+# the pinned stan SHA. git apply is atomic (all-or-nothing), and the
+# reverse-check branch makes re-running safe. deps/stan can be symlinked
+# into several worktrees (and the symlink makes repo-relative paths lie),
+# so the patch is located from this script's own directory.
+STAN_PATCH="$PWD/../patches/deps-stan/0001-base_nuts-scratch-hoist.patch"
+if [ ! -f "$STAN_PATCH" ]; then
+  echo "missing $STAN_PATCH" >&2
+  exit 1
+fi
+if git -C stan apply --check --reverse "$STAN_PATCH" 2>/dev/null; then
+  echo "deps/stan: scratch-hoist patch already applied"
+else
+  git -C stan apply "$STAN_PATCH"
+  echo "deps/stan: applied $(basename "$STAN_PATCH")"
+fi
+
 # stanc3 release binary (pinned nightly, stanc3 ac69570). Per-OS asset name.
 STANC_ASSET=mac-arm64-stanc
 case "$(uname -s)-$(uname -m)" in

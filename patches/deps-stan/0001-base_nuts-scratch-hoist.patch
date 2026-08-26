@@ -1,0 +1,129 @@
+--- a/src/stan/mcmc/hmc/nuts/base_nuts.hpp
++++ b/src/stan/mcmc/hmc/nuts/base_nuts.hpp
+@@ -83,6 +83,7 @@
+ 
+     this->hamiltonian_.sample_p(this->z_, this->rand_int_);
+     this->hamiltonian_.init(this->z_, logger);
++    init_scratch();
+ 
+     ps_point z_fwd(this->z_);  // State at forward end of trajectory
+     ps_point z_bck(z_fwd);     // State at backward end of trajectory
+@@ -179,7 +180,8 @@
+           = compute_criterion(p_sharp_bck_bck, p_sharp_fwd_fwd, rho);
+ 
+       // Demand satisfaction between subtrees
+-      Eigen::VectorXd rho_extended = rho_bck + p_fwd_bck;
++      Eigen::VectorXd& rho_extended = scratch_rho_extended_;
++      rho_extended = rho_bck + p_fwd_bck;
+ 
+       persist_criterion
+           &= compute_criterion(p_sharp_bck_bck, p_sharp_fwd_bck, rho_extended);
+@@ -285,11 +287,19 @@
+     // Build the initial subtree
+     double log_sum_weight_init = -std::numeric_limits<double>::infinity();
+ 
+-    // Momentum and sharp momentum at end of the initial subtree
+-    Eigen::VectorXd p_init_end(this->z_.p.size());
+-    Eigen::VectorXd p_sharp_init_end(this->z_.p.size());
++    // Momentum and sharp momentum at end of the initial subtree.
++    // Phase 2a scratch (fortk F-10, patches/stan-2a2): per-depth hoisted
++    // buffers replace the per-node local constructions; a node at depth d
++    // touches only slot d while its children (depth d - 1) touch slot
++    // d - 1, so no slot is live at two depths at once. Values are
++    // identical to the originals: setZero() == VectorXd::Zero(), and the
++    // uninitialized constructions were always fully assigned by the
++    // children before being read.
++    Eigen::VectorXd& p_init_end = scratch_p_init_end_[depth];
++    Eigen::VectorXd& p_sharp_init_end = scratch_p_sharp_init_end_[depth];
+ 
+-    Eigen::VectorXd rho_init = Eigen::VectorXd::Zero(rho.size());
++    Eigen::VectorXd& rho_init = scratch_rho_init_[depth];
++    rho_init.setZero();
+ 
+     bool valid_init
+         = build_tree(depth - 1, z_propose, p_sharp_beg, p_sharp_init_end,
+@@ -300,20 +310,22 @@
+       return false;
+ 
+     // Build the final subtree
+-    ps_point z_propose_final(this->z_);
++    ps_point& z_propose_final = scratch_z_propose_final_[depth];
++    z_propose_final = this->z_;
+ 
+     double log_sum_weight_final = -std::numeric_limits<double>::infinity();
+ 
+     // Momentum and sharp momentum at beginning of the final subtree
+-    Eigen::VectorXd p_final_beg(this->z_.p.size());
+-    Eigen::VectorXd p_sharp_final_beg(this->z_.p.size());
++    Eigen::VectorXd& p_final_beg = scratch_p_final_beg_[depth];
++    Eigen::VectorXd& p_sharp_final_beg = scratch_p_sharp_final_beg_[depth];
+ 
+-    Eigen::VectorXd rho_final = Eigen::VectorXd::Zero(rho.size());
++    Eigen::VectorXd& rho_final = scratch_rho_final_[depth];
++    rho_final.setZero();
+ 
+     bool valid_final
+-        = build_tree(depth - 1, z_propose_final, p_sharp_final_beg, p_sharp_end,
+-                     rho_final, p_final_beg, p_end, H0, sign, n_leapfrog,
+-                     log_sum_weight_final, sum_metro_prob, logger);
++        = build_tree(depth - 1, z_propose_final, p_sharp_final_beg,
++                     p_sharp_end, rho_final, p_final_beg, p_end, H0, sign,
++                     n_leapfrog, log_sum_weight_final, sum_metro_prob, logger);
+ 
+     if (!valid_final)
+       return false;
+@@ -332,7 +344,8 @@
+         z_propose = z_propose_final;
+     }
+ 
+-    Eigen::VectorXd rho_subtree = rho_init + rho_final;
++    Eigen::VectorXd& rho_subtree = scratch_rho_subtree_[depth];
++    rho_subtree = rho_init + rho_final;
+     rho += rho_subtree;
+ 
+     // Demand satisfaction around merged subtrees
+@@ -357,7 +370,44 @@
+ 
+   int n_leapfrog_;
+   bool divergent_;
++
++  // Phase 2a scratch (fortk F-10, patches/stan-2a2): build_tree's
++  // per-node vectors hoisted out of the recursion, indexed by subtree
++  // depth, plus transition()'s rho_extended. Sized once on the first
++  // transition; kills the ~10 heap allocations per internal build_tree
++  // node (~630 per depth-6 transition) that dominated the small-model
++  // sampler loop. Arithmetic is unchanged, so draws stay bit-identical.
++  std::vector<Eigen::VectorXd> scratch_p_init_end_;
++  std::vector<Eigen::VectorXd> scratch_p_sharp_init_end_;
++  std::vector<Eigen::VectorXd> scratch_rho_init_;
++  std::vector<Eigen::VectorXd> scratch_p_final_beg_;
++  std::vector<Eigen::VectorXd> scratch_p_sharp_final_beg_;
++  std::vector<Eigen::VectorXd> scratch_rho_final_;
++  std::vector<Eigen::VectorXd> scratch_rho_subtree_;
++  std::vector<ps_point> scratch_z_propose_final_;
++  Eigen::VectorXd scratch_rho_extended_;
++  Eigen::Index scratch_n_ = 0;
++
+   double energy_;
++
++ private:
++  void init_scratch() {
++    const Eigen::Index n = this->z_.p.size();
++    const int d = this->max_depth_ + 1;
++    if (scratch_n_ == n
++        && static_cast<int>(scratch_p_init_end_.size()) >= d)
++      return;
++    scratch_p_init_end_.assign(d, Eigen::VectorXd(n));
++    scratch_p_sharp_init_end_.assign(d, Eigen::VectorXd(n));
++    scratch_rho_init_.assign(d, Eigen::VectorXd::Zero(n));
++    scratch_p_final_beg_.assign(d, Eigen::VectorXd(n));
++    scratch_p_sharp_final_beg_.assign(d, Eigen::VectorXd(n));
++    scratch_rho_final_.assign(d, Eigen::VectorXd::Zero(n));
++    scratch_rho_subtree_.assign(d, Eigen::VectorXd(n));
++    scratch_z_propose_final_.assign(d, ps_point(static_cast<int>(n)));
++    scratch_rho_extended_ = Eigen::VectorXd(n);
++    scratch_n_ = n;
++  }
+ };
+ 
+ }  // namespace mcmc
