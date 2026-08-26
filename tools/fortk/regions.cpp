@@ -2845,7 +2845,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
-                 "[--sample W S] [--census W S] [--profile] [--inspect] "
+                 "[--sample W S [--seed N] [--chain-id C] "
+                 "[--sampler nuts|walnuts]] [--census W S] "
+                 "[--profile] [--inspect] "
                  "[--skip-cache]\n");
     return 2;
   }
@@ -2856,6 +2858,9 @@ int main(int argc, char** argv) {
   bool do_bench = true, do_verify = true, inspect = false, profile = false,
        skip_cache = false, do_direct = true;
   int sample_w = 0, sample_s = 0, census_w = 0, census_s = 0;
+  uint32_t sample_seed = 20260826u;
+  int sample_chain = 1;
+  std::string sample_sampler = "nuts";
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -2871,6 +2876,16 @@ int main(int argc, char** argv) {
     } else if (a == "--census" && i + 2 < argc) {
       census_w = std::atoi(argv[++i]);
       census_s = std::atoi(argv[++i]);
+    }
+    // F-8 measurement plumbing (pre-registered): seed/chain-id/sampler
+    // selection for the --sample path. Defaults reproduce the old hardcoded
+    // behavior exactly (seed 20260826, chain 1, nuts).
+    else if (a == "--seed" && i + 1 < argc) sample_seed = (uint32_t)std::stoul(argv[++i]);
+    else if (a == "--chain-id" && i + 1 < argc) sample_chain = std::stoi(argv[++i]);
+    else if (a == "--sampler" && i + 1 < argc) {
+      sample_sampler = argv[++i];
+      if (sample_sampler != "nuts" && sample_sampler != "walnuts")
+        reject("unknown sampler " + sample_sampler);
     } else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3567,15 +3582,84 @@ int main(int argc, char** argv) {
 
   // ---- gate (c): sampling smoke ----
   if (sample_w > 0 && sample_s > 0) {
+    if (sample_sampler == "walnuts") {
+      // F-8 arm D: WALNUTS on the fused executor (same path the F-4b census
+      // drove: the runtime's run_walnuts over a region-rewritten graph).
+      // Defaults from WalnutsConfig; seed/chain/warmup/samples from the CLI.
+      stanli::WalnutsConfig cfgw;
+      cfgw.seed = sample_seed;
+      cfgw.chain_id = sample_chain;
+      cfgw.warmup = sample_w;
+      cfgw.samples = sample_s;
+      cfgw.max_depth = 10;
+      stanli::SamplerStats stw;
+      const double tw0 = now_s();
+      auto dw = stanli::run_walnuts(ex1, cfgw, &stw);
+      const double tw1 = now_s() - tw0;
+      int divw = 0;
+      for (const auto& r : stw.rows) divw += (int)r[5];  // NaN in walnuts
+      std::printf("SAMPLE sampler=walnuts seed=%u warmup=%d samples=%d "
+                  "draws=%zu divergences=%d(n/a-NaN)\n",
+                  cfgw.seed, sample_w, sample_s, dw.size(), divw);
+      std::printf("SAMPLE_WALL sampler=walnuts seed=%u chain_id=%d "
+                  "exec1_s=%.6f exec0_s=nan\n",
+                  cfgw.seed, cfgw.chain_id, tw1);
+      // Fused draws CSV (constrained columns via the model's views).
+      {
+        const auto& cols = cm.views;
+        const std::vector<std::string> names =
+            stanli::CompiledModel::csv_names(cols);
+        const std::string path =
+            outdir + "/sample_walnuts_seed" + std::to_string(cfgw.seed) +
+            "_chain" + std::to_string(cfgw.chain_id) + ".csv";
+        std::ofstream f(path);
+        f << "# fortk_t1r F-8 plumbing sampler=walnuts seed=" << cfgw.seed
+          << " chain_id=" << cfgw.chain_id << " warmup=" << sample_w
+          << " samples=" << sample_s << " fused=ex1\n";
+        f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
+             "divergent__,energy__";
+        for (const auto& n : names) f << "," << n;
+        f << "\n";
+        std::vector<double> row;
+        for (size_t d = 0; d < dw.size(); ++d) {
+          // Constrain through the UNFUSED executor: it computes every slot
+          // (the fused graph may keep constrain outputs internal to the
+          // region, leaving view slots stale). Same math, F-6-verified.
+          std::memcpy(ex0.params_data(), dw[d].data(), sizeof(double) * np);
+          ex0.run_forward_only();
+          row.clear();
+          for (const auto& v : cols) {
+            const double* p = ex0.value_ptr(v.slot);
+            for (int64_t i = 0; i < v.len; ++i)
+              row.push_back(p[v.storage_index(i)]);
+          }
+          for (int k = 0; k < 7; ++k) f << (k ? "," : "") << stw.rows[d][k];
+          for (double v : row) f << "," << v;
+          f << "\n";
+        }
+        if (!f) reject("cannot write " + path);
+        std::printf("SAMPLE_CSV path=%s rows=%zu cols=%zu\n", path.c_str(),
+                    dw.size(), names.size());
+      }
+    } else {
     stanli::NutsConfig cfg;
-    cfg.seed = 20260826u;
-    cfg.chain_id = 1;
+    cfg.seed = sample_seed;
+    cfg.chain_id = sample_chain;
     cfg.warmup = sample_w;
     cfg.samples = sample_s;
     cfg.max_depth = 10;
     stanli::SamplerStats st0, st1;
-    auto d0 = stanli::run_nuts(ex0, cfg, &st0);
-    auto d1 = stanli::run_nuts(ex1, cfg, &st1);
+    std::vector<std::vector<double>> d0, d1;
+    const double t_ex0_sample = [&] {
+      const double t0s = now_s();
+      d0 = stanli::run_nuts(ex0, cfg, &st0);
+      return now_s() - t0s;
+    }();
+    const double t_ex1_sample = [&] {
+      const double t0s = now_s();
+      d1 = stanli::run_nuts(ex1, cfg, &st1);
+      return now_s() - t0s;
+    }();
     double maxd = -1;
     size_t ndiff = 0;
     if (d0.size() == d1.size() && !d0.empty()) {
@@ -3648,6 +3732,49 @@ int main(int argc, char** argv) {
             "worst_z=%.2f at coord=%lld\n",
             seed, a0.size(), a1.size(), dm, worst_z, (long long)worst_k);
       }
+    }
+    // F-8 plumbing: machine-readable sampling walls (sampler phase only;
+    // stanc/lower/emit/clang/verify/bench excluded — see FORTK line).
+    std::printf("SAMPLE_WALL sampler=nuts seed=%u chain_id=%d "
+                "exec0_s=%.6f exec1_s=%.6f\n",
+                cfg.seed, cfg.chain_id, t_ex0_sample, t_ex1_sample);
+    // F-8 plumbing: fused (ex1) draws CSV, constrained columns via the
+    // model's views — same production path stanli_run uses (params in,
+    // forward-only, read view slots).
+    {
+      const auto& cols = cm.views;
+      const std::vector<std::string> names =
+          stanli::CompiledModel::csv_names(cols);
+      const std::string path =
+          outdir + "/sample_nuts_seed" + std::to_string(cfg.seed) +
+          "_chain" + std::to_string(cfg.chain_id) + ".csv";
+      std::ofstream f(path);
+      f << "# fortk_t1r F-8 plumbing sampler=nuts seed=" << cfg.seed
+        << " chain_id=" << cfg.chain_id << " warmup=" << sample_w
+        << " samples=" << sample_s << " fused=ex1\n";
+      f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
+           "divergent__,energy__";
+      for (const auto& n : names) f << "," << n;
+      f << "\n";
+      std::vector<double> row;
+      for (size_t d = 0; d < d1.size(); ++d) {
+        // Constrain through the UNFUSED executor (see walnuts branch note).
+        std::memcpy(ex0.params_data(), d1[d].data(), sizeof(double) * np);
+        ex0.run_forward_only();
+        row.clear();
+        for (const auto& v : cols) {
+          const double* p = ex0.value_ptr(v.slot);
+          for (int64_t i = 0; i < v.len; ++i)
+            row.push_back(p[v.storage_index(i)]);
+        }
+        for (int k = 0; k < 7; ++k) f << (k ? "," : "") << st1.rows[d][k];
+        for (double v : row) f << "," << v;
+        f << "\n";
+      }
+      if (!f) reject("cannot write " + path);
+      std::printf("SAMPLE_CSV path=%s rows=%zu cols=%zu\n", path.c_str(),
+                  d1.size(), names.size());
+    }
     }
   }
 
