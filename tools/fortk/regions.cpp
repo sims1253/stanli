@@ -3406,12 +3406,33 @@ int main(int argc, char** argv) {
     std::vector<double> pt(np), g0v(np), g1v(np);
     double worst_g = 0, worst_l = 0;
     const bool dbg = std::getenv("FORTK_DEBUG") != nullptr;
+    // F-13.2 cross-arm gate plumbing: FORTK_DUMP=<prefix> records the 64
+    // seeded points' lp and full gradients for BOTH executors as %.17g, so
+    // a stock-two-call run and a fused run can be diffed byte for byte at
+    // identical inputs (the points are a pure function of the seed and np).
+    std::FILE* dump0 = nullptr;
+    std::FILE* dump1 = nullptr;
+    if (const char* dp = std::getenv("FORTK_DUMP")) {
+      dump0 = std::fopen((std::string(dp) + ".ex0").c_str(), "w");
+      dump1 = std::fopen((std::string(dp) + ".ex1").c_str(), "w");
+      if (!dump0 || !dump1) reject("FORTK_DUMP fopen");
+    }
     for (int it = 0; it < 64; ++it) {
       for (int64_t k = 0; k < np; ++k) pt[k] = n01(rng);
       std::memcpy(ex0.params_data(), pt.data(), sizeof(double) * np);
       std::memcpy(ex1.params_data(), pt.data(), sizeof(double) * np);
       const double l0 = ex0.gradient(g0v.data());
       const double l1 = ex1.gradient(g1v.data());
+      if (dump0) {
+        std::fprintf(dump0, "pt %d lp %.17g\n", it, l0);
+        for (int64_t k = 0; k < np; ++k)
+          std::fprintf(dump0, "g %lld %.17g\n", (long long)k, g0v[k]);
+      }
+      if (dump1) {
+        std::fprintf(dump1, "pt %d lp %.17g\n", it, l1);
+        for (int64_t k = 0; k < np; ++k)
+          std::fprintf(dump1, "g %lld %.17g\n", (long long)k, g1v[k]);
+      }
       double dn = 0, dd = 0;
       for (int64_t k = 0; k < np; ++k) {
         const double e = g1v[k] - g0v[k];
@@ -3428,6 +3449,8 @@ int main(int argc, char** argv) {
                        (long long)k, g0v[k], g1v[k]);
       }
     }
+    if (dump0) std::fclose(dump0);
+    if (dump1) std::fclose(dump1);
     const bool pass = worst_g < 1e-9 && worst_l < 1e-9;
     std::printf("VERIFY points=64 seed=20260826 grad_relL2_max=%.3e "
                 "logp_rel_max=%.3e GATE_CORRECTNESS=%s\n",
