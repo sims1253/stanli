@@ -23,21 +23,21 @@ fetch stan https://github.com/stan-dev/stan.git "$STAN_SHA" src/stan
 
 # fortk F-10: carry the Phase-2a base_nuts scratch-hoist patch (apin
 # patches/stan-2a2-scratch-hoist-PLAN.md, adapted to c96d0411) on top of
-# the pinned stan SHA. git apply is atomic (all-or-nothing), and the
-# reverse-check branch makes re-running safe. deps/stan can be symlinked
-# into several worktrees (and the symlink makes repo-relative paths lie),
-# so the patch is located from this script's own directory.
-STAN_PATCH="$PWD/../patches/deps-stan/0001-base_nuts-scratch-hoist.patch"
-if [ ! -f "$STAN_PATCH" ]; then
-  echo "missing $STAN_PATCH" >&2
-  exit 1
-fi
-if git -C stan apply --check --reverse "$STAN_PATCH" 2>/dev/null; then
-  echo "deps/stan: scratch-hoist patch already applied"
-else
-  git -C stan apply "$STAN_PATCH"
-  echo "deps/stan: applied $(basename "$STAN_PATCH")"
-fi
+# the pinned stan SHA; fortk F-17 adds the endpoint-carry patch (C.1).
+# git apply is atomic (all-or-nothing), and the reverse-check branch
+# makes re-running safe. deps/stan can be symlinked into several
+# worktrees (and the symlink makes repo-relative paths lie), so the
+# patches are located from this script's own directory and applied in
+# sorted order -- 0002's context assumes 0001 is already in.
+for STAN_PATCH in "$PWD"/../patches/deps-stan/*.patch; do
+  [ -f "$STAN_PATCH" ] || continue
+  if git -C stan apply --check --reverse "$STAN_PATCH" 2>/dev/null; then
+    echo "deps/stan: $(basename "$STAN_PATCH") already applied"
+  else
+    git -C stan apply "$STAN_PATCH"
+    echo "deps/stan: applied $(basename "$STAN_PATCH")"
+  fi
+done
 
 # Do not fetch stanc3's moving `nightly` release here. It is replaced in
 # place, so its URL cannot identify the compiler bytes a release used.

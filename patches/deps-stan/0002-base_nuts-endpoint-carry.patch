@@ -1,0 +1,72 @@
+--- a/src/stan/mcmc/hmc/nuts/base_nuts.hpp
++++ b/src/stan/mcmc/hmc/nuts/base_nuts.hpp
+@@ -7,6 +7,7 @@
+ #include <stan/mcmc/hmc/hamiltonians/ps_point.hpp>
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <limits>
+ #include <string>
+ #include <vector>
+@@ -82,7 +83,26 @@
+     this->seed(init_sample.cont_params());
+ 
+     this->hamiltonian_.sample_p(this->z_, this->rand_int_);
+-    this->hamiltonian_.init(this->z_, logger);
++    // fortk F-17 (C.1, endpoint threading): the state this transition
++    // starts from is, byte for byte, the state the previous transition
++    // ended on -- the epilogue below leaves z_ == z_sample and the driver
++    // feeds that same q back in -- and its V and g were computed by an
++    // actual potential-gradient evaluation at that q. The gradient is
++    // deterministic, so re-running init here would reproduce exactly the
++    // doubles already carried in carry_*; restore them and skip the call.
++    // init consumes no RNG on either path, and a q that does not match
++    // (first transition, or a driver that reseeds elsewhere) falls back
++    // to the stock init.
++    if (carry_valid_
++        && this->z_.q.size() == static_cast<Eigen::Index>(carry_q_.size())
++        && 0 == std::memcmp(this->z_.q.data(), carry_q_.data(),
++                            sizeof(double) * carry_q_.size())) {
++      this->z_.V = carry_V_;
++      for (Eigen::Index i = 0; i < this->z_.g.size(); ++i)
++        this->z_.g(i) = carry_g_[static_cast<size_t>(i)];
++    } else {
++      this->hamiltonian_.init(this->z_, logger);
++    }
+     init_scratch();
+ 
+     ps_point z_fwd(this->z_);  // State at forward end of trajectory
+@@ -202,6 +222,17 @@
+ 
+     this->z_.ps_point::operator=(z_sample);
+     this->energy_ = this->hamiltonian_.H(this->z_);
++    // fortk F-17 (C.1): record the endpoint this transition hands to the
++    // next one. z_ == z_sample here, so (q, V, g) is the consistent
++    // evaluated triple the next transition would otherwise re-derive.
++    carry_valid_ = true;
++    carry_V_ = this->z_.V;
++    carry_q_.resize(static_cast<size_t>(this->z_.q.size()));
++    carry_g_.resize(static_cast<size_t>(this->z_.g.size()));
++    std::memcpy(carry_q_.data(), this->z_.q.data(),
++                sizeof(double) * carry_q_.size());
++    std::memcpy(carry_g_.data(), this->z_.g.data(),
++                sizeof(double) * carry_g_.size());
+     return sample(this->z_.q, -this->z_.V, accept_prob);
+   }
+ 
+@@ -388,6 +419,15 @@
+   Eigen::VectorXd scratch_rho_extended_;
+   Eigen::Index scratch_n_ = 0;
+ 
++  // fortk F-17 (C.1, endpoint threading): the previous transition's
++  // accepted (q, V, g), recorded in the epilogue above and consulted at
++  // the top of the next transition. Sized on first use; plain byte
++  // buffers so the restore is a copy of the exact doubles.
++  std::vector<double> carry_q_;
++  std::vector<double> carry_g_;
++  double carry_V_ = 0.0;
++  bool carry_valid_ = false;
++
+   double energy_;
+ 
+  private:
