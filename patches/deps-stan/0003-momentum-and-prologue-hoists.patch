@@ -1,0 +1,213 @@
+--- a/src/stan/mcmc/hmc/nuts/base_nuts.hpp
++++ b/src/stan/mcmc/hmc/nuts/base_nuts.hpp
+@@ -105,30 +105,48 @@
+     }
+     init_scratch();
+ 
+-    ps_point z_fwd(this->z_);  // State at forward end of trajectory
+-    ps_point z_bck(z_fwd);     // State at backward end of trajectory
+-
+-    ps_point z_sample(z_fwd);
+-    ps_point z_propose(z_fwd);
++    // fortk F-17 (C.3.2, H3): the four phase-space points and nine
++    // momentum vectors this prologue used to construct per transition
++    // are hoisted scratch (sized in init_scratch). Assignments copy the
++    // same values the copy-constructors did, into storage that persists;
++    // downstream code sees identical numbers.
++    ps_point& z_fwd = scratch_z_fwd_[0];  // State at forward end
++    z_fwd = this->z_;
++    ps_point& z_bck = scratch_z_bck_[0];  // State at backward end
++    z_bck = z_fwd;
++
++    ps_point& z_sample = scratch_z_sample_[0];
++    z_sample = z_fwd;
++    ps_point& z_propose = scratch_z_propose_[0];
++    z_propose = z_fwd;
+ 
+     // Momentum and sharp momentum at forward end of forward subtree
+-    Eigen::VectorXd p_fwd_fwd = this->z_.p;
+-    Eigen::VectorXd p_sharp_fwd_fwd = this->hamiltonian_.dtau_dp(this->z_);
++    Eigen::VectorXd& p_fwd_fwd = scratch_p_fwd_fwd_;
++    p_fwd_fwd = this->z_.p;
++    Eigen::VectorXd& p_sharp_fwd_fwd = scratch_p_sharp_fwd_fwd_;
++    this->hamiltonian_.dtau_dp_into(this->z_, p_sharp_fwd_fwd);
+ 
+     // Momentum and sharp momentum at backward end of forward subtree
+-    Eigen::VectorXd p_fwd_bck = this->z_.p;
+-    Eigen::VectorXd p_sharp_fwd_bck = p_sharp_fwd_fwd;
++    Eigen::VectorXd& p_fwd_bck = scratch_p_fwd_bck_;
++    p_fwd_bck = this->z_.p;
++    Eigen::VectorXd& p_sharp_fwd_bck = scratch_p_sharp_fwd_bck_;
++    p_sharp_fwd_bck = p_sharp_fwd_fwd;
+ 
+     // Momentum and sharp momentum at forward end of backward subtree
+-    Eigen::VectorXd p_bck_fwd = this->z_.p;
+-    Eigen::VectorXd p_sharp_bck_fwd = p_sharp_fwd_fwd;
++    Eigen::VectorXd& p_bck_fwd = scratch_p_bck_fwd_;
++    p_bck_fwd = this->z_.p;
++    Eigen::VectorXd& p_sharp_bck_fwd = scratch_p_sharp_bck_fwd_;
++    p_sharp_bck_fwd = p_sharp_fwd_fwd;
+ 
+     // Momentum and sharp momentum at backward end of backward subtree
+-    Eigen::VectorXd p_bck_bck = this->z_.p;
+-    Eigen::VectorXd p_sharp_bck_bck = p_sharp_fwd_fwd;
++    Eigen::VectorXd& p_bck_bck = scratch_p_bck_bck_;
++    p_bck_bck = this->z_.p;
++    Eigen::VectorXd& p_sharp_bck_bck = scratch_p_sharp_bck_bck_;
++    p_sharp_bck_bck = p_sharp_fwd_fwd;
+ 
+     // Integrated momenta along trajectory
+-    Eigen::VectorXd rho = this->z_.p.transpose();
++    Eigen::VectorXd& rho = scratch_rho_;
++    rho = this->z_.p.transpose();
+ 
+     // Log sum of state weights (offset by H0) along trajectory
+     double log_sum_weight = 0;  // log(exp(H0 - H0))
+@@ -143,8 +161,12 @@
+ 
+     while (this->depth_ < this->max_depth_) {
+       // Build a new subtree in a random direction
+-      Eigen::VectorXd rho_fwd = Eigen::VectorXd::Zero(rho.size());
+-      Eigen::VectorXd rho_bck = Eigen::VectorXd::Zero(rho.size());
++      // fortk F-17 (C.3.2, H9): per-iteration Zero() constructions
++      // hoisted; setZero() writes the same zeros into kept storage.
++      Eigen::VectorXd& rho_fwd = scratch_rho_fwd_;
++      rho_fwd.setZero(rho.size());
++      Eigen::VectorXd& rho_bck = scratch_rho_bck_;
++      rho_bck.setZero(rho.size());
+ 
+       bool valid_subtree = false;
+       double log_sum_weight_subtree = -std::numeric_limits<double>::infinity();
+@@ -304,7 +326,7 @@
+ 
+       z_propose = this->z_;
+ 
+-      p_sharp_beg = this->hamiltonian_.dtau_dp(this->z_);
++      this->hamiltonian_.dtau_dp_into(this->z_, p_sharp_beg);
+       p_sharp_end = p_sharp_beg;
+ 
+       rho += this->z_.p;
+@@ -419,6 +441,27 @@
+   Eigen::VectorXd scratch_rho_extended_;
+   Eigen::Index scratch_n_ = 0;
+ 
++  // fortk F-17 (C.3.2, H3/H9): transition-prologue state hoisted out of
++  // transition() -- the four phase-space points, the nine momentum
++  // vectors, and the doubling loop's per-iteration rho pair. Sized once
++  // in init_scratch(); values are written by the same assignments that
++  // the per-transition constructions performed.
++  std::vector<ps_point> scratch_z_fwd_;
++  std::vector<ps_point> scratch_z_bck_;
++  std::vector<ps_point> scratch_z_sample_;
++  std::vector<ps_point> scratch_z_propose_;
++  Eigen::VectorXd scratch_p_fwd_fwd_;
++  Eigen::VectorXd scratch_p_sharp_fwd_fwd_;
++  Eigen::VectorXd scratch_p_fwd_bck_;
++  Eigen::VectorXd scratch_p_sharp_fwd_bck_;
++  Eigen::VectorXd scratch_p_bck_fwd_;
++  Eigen::VectorXd scratch_p_sharp_bck_fwd_;
++  Eigen::VectorXd scratch_p_bck_bck_;
++  Eigen::VectorXd scratch_p_sharp_bck_bck_;
++  Eigen::VectorXd scratch_rho_;
++  Eigen::VectorXd scratch_rho_fwd_;
++  Eigen::VectorXd scratch_rho_bck_;
++
+   // fortk F-17 (C.1, endpoint threading): the previous transition's
+   // accepted (q, V, g), recorded in the epilogue above and consulted at
+   // the top of the next transition. Sized on first use; plain byte
+@@ -446,6 +489,21 @@
+     scratch_rho_subtree_.assign(d, Eigen::VectorXd(n));
+     scratch_z_propose_final_.assign(d, ps_point(static_cast<int>(n)));
+     scratch_rho_extended_ = Eigen::VectorXd(n);
++    scratch_z_fwd_.assign(1, ps_point(static_cast<int>(n)));
++    scratch_z_bck_.assign(1, ps_point(static_cast<int>(n)));
++    scratch_z_sample_.assign(1, ps_point(static_cast<int>(n)));
++    scratch_z_propose_.assign(1, ps_point(static_cast<int>(n)));
++    scratch_p_fwd_fwd_ = Eigen::VectorXd(n);
++    scratch_p_sharp_fwd_fwd_ = Eigen::VectorXd(n);
++    scratch_p_fwd_bck_ = Eigen::VectorXd(n);
++    scratch_p_sharp_fwd_bck_ = Eigen::VectorXd(n);
++    scratch_p_bck_fwd_ = Eigen::VectorXd(n);
++    scratch_p_sharp_bck_fwd_ = Eigen::VectorXd(n);
++    scratch_p_bck_bck_ = Eigen::VectorXd(n);
++    scratch_p_sharp_bck_bck_ = Eigen::VectorXd(n);
++    scratch_rho_ = Eigen::VectorXd(n);
++    scratch_rho_fwd_ = Eigen::VectorXd(n);
++    scratch_rho_bck_ = Eigen::VectorXd(n);
+     scratch_n_ = n;
+   }
+ };
+--- a/src/stan/mcmc/hmc/hamiltonians/diag_e_metric.hpp
++++ b/src/stan/mcmc/hmc/hamiltonians/diag_e_metric.hpp
+@@ -41,6 +41,23 @@
+     return z.g;
+   }
+ 
++  // fortk F-17 (C.3.1, H2): buffer-writing twins of the two return-by-value
++  // momentum accessors. Same expressions, evaluated into caller-owned
++  // storage: after the caller's first sizing, the per-call heap
++  // allocation of the return temporary is gone and the value arithmetic
++  // is unchanged. Non-virtual, statically dispatched through the
++  // concrete Hamiltonian template parameter (the same mechanism the
++  // direct-double seam uses); the virtual return-by-value forms remain
++  // for every other caller.
++  void dtau_dp_into(diag_e_point& z, Eigen::VectorXd& out) {
++    out = z.inv_e_metric_.cwiseProduct(z.p);
++  }
++
++  void dphi_dq_into(diag_e_point& z, callbacks::logger& /*logger*/,
++                    Eigen::VectorXd& out) {
++    out = z.g;
++  }
++
+   void sample_p(diag_e_point& z, BaseRNG& rng) {
+     boost::variate_generator<BaseRNG&, boost::normal_distribution<> >
+         rand_diag_gaus(rng, boost::normal_distribution<>());
+--- a/src/stan/mcmc/hmc/integrators/expl_leapfrog.hpp
++++ b/src/stan/mcmc/hmc/integrators/expl_leapfrog.hpp
+@@ -16,20 +16,42 @@
+   void begin_update_p(typename Hamiltonian::PointType& z,
+                       Hamiltonian& hamiltonian, double epsilon,
+                       callbacks::logger& logger) {
+-    z.p -= epsilon * hamiltonian.dphi_dq(z, logger);
++    // fortk F-17 (C.3.1, H2): the gradient snapshot that dphi_dq used to
++    // return by value goes into a member buffer instead -- same element
++    // copies, one fewer heap pair per half-kick.
++    ensure_scratch(z.g.size());
++    hamiltonian.dphi_dq_into(z, logger, buf_g_);
++    z.p -= epsilon * buf_g_;
+   }
+ 
+   void update_q(typename Hamiltonian::PointType& z, Hamiltonian& hamiltonian,
+                 double epsilon, callbacks::logger& logger) {
+-    z.q += epsilon * hamiltonian.dtau_dp(z);
++    ensure_scratch(z.g.size());
++    hamiltonian.dtau_dp_into(z, buf_psharp_);
++    z.q += epsilon * buf_psharp_;
+     hamiltonian.update_potential_gradient(z, logger);
+   }
+ 
+   void end_update_p(typename Hamiltonian::PointType& z,
+                     Hamiltonian& hamiltonian, double epsilon,
+                     callbacks::logger& logger) {
+-    z.p -= epsilon * hamiltonian.dphi_dq(z, logger);
++    ensure_scratch(z.g.size());
++    hamiltonian.dphi_dq_into(z, logger, buf_g_);
++    z.p -= epsilon * buf_g_;
+   }
++
++ private:
++  // Sized on first use (the integrator is constructed before the model
++  // dimension is reachable through it); a size compare per call is the
++  // whole cost after that.
++  void ensure_scratch(Eigen::Index n) {
++    if (buf_g_.size() != n) {
++      buf_g_.resize(n);
++      buf_psharp_.resize(n);
++    }
++  }
++  Eigen::VectorXd buf_g_;
++  Eigen::VectorXd buf_psharp_;
+ };
+ 
+ }  // namespace mcmc
