@@ -106,6 +106,45 @@ class ExecutorModel {
     }
   }
 
+  // fortk F-17 (C.5 direct-double seam): the double-path twin of the var
+  // path above, for samplers that bypass the var tape entirely
+  // (stanli::diag_e_metric_direct calls this). Semantics are pinned to the
+  // var path it replaces so the doubles are bitwise what
+  // stan::model::gradient would have produced: same theta copy, same
+  // endpoint cache (STANLI_ENDPOINT_CACHE governs both; hits serve the
+  // identical cached value/grad and count on the executor), same throw
+  // behavior (executor exception => value -inf with a zeros gradient --
+  // exactly what x_var.adj() holds when the var path returns a plain
+  // -inf var with no precomputed node, which the hamiltonian negation
+  // then turns into V=+inf / g=-0.0 on both paths).
+  double log_prob_grad_direct(const Eigen::VectorXd& q,
+                              Eigen::VectorXd& g) const {
+    const int64_t n = ex_->n_params();
+    for (int64_t i = 0; i < n; ++i) theta_[(size_t)i] = q(i);
+    if (cache_on_ && cache_valid_
+        && std::memcmp(theta_.data(), cache_theta_.data(),
+                       sizeof(double) * (size_t)n)
+               == 0) {
+      ex_->note_endpoint_cache_hit();
+      for (int64_t i = 0; i < n; ++i) g(i) = grad_[(size_t)i];
+      return cache_value_;
+    }
+    for (int64_t i = 0; i < n; ++i) ex_->params_data()[i] = theta_[(size_t)i];
+    double value;
+    try {
+      value = ex_->gradient(grad_.data());
+    } catch (const std::exception&) {
+      for (int64_t i = 0; i < n; ++i) g(i) = 0.0;
+      return -std::numeric_limits<double>::infinity();
+    }
+    cache_valid_ = true;
+    cache_value_ = value;
+    std::memcpy(cache_theta_.data(), theta_.data(),
+                sizeof(double) * (size_t)n);
+    for (int64_t i = 0; i < n; ++i) g(i) = grad_[(size_t)i];
+    return value;
+  }
+
   // The std::vector form of the same call. stan::model::log_prob_grad and
   // log_prob_propto each have two overloads and the optimizers reach for
   // this one; forwarding keeps a single definition of what log_prob means.
