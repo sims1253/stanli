@@ -9,10 +9,21 @@
 #include <stan/mcmc/hmc/nuts/adapt_diag_e_nuts.hpp>
 #include <stan/services/util/create_rng.hpp>
 
+// fortk F-17 (C.5): the NUTS driver instantiates the direct-double seam
+// (diag_e_metric_direct + adapt_diag_e_nuts_direct) instead of
+// stan::mcmc::adapt_diag_e_nuts. Same deps/stan sampler code, same RNG
+// stream, same arithmetic; only the potential-gradient call swaps the var
+// tape for the executor's raw doubles (byte-identical values -- see
+// direct_nuts.hpp). STANLI_DIRECT_SEAM=0 restores the stock instantiation
+// in the same binary (A/B kill switch).
+#include <stanli/direct_nuts.hpp>
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <thread>
 
 namespace stanli {
@@ -31,7 +42,11 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   using rng_t = stan::rng_t;
   ExecutorModel model(ex);
   rng_t rng = stan::services::util::create_rng(cfg.seed, cfg.chain_id);
-  stan::mcmc::adapt_diag_e_nuts<ExecutorModel, rng_t> sampler(model, rng);
+  // fortk F-17 (C.5): direct-double seam, with an in-binary kill switch
+  // (STANLI_DIRECT_SEAM=0 restores the stock sampler) for A/B measurement.
+  // The two sampler types share no common base (different Hamiltonian
+  // template arguments), so the loop runs through a generic lambda.
+  const auto run_with = [&](auto& sampler) {
   stan::callbacks::logger logger;
 
   const int64_t n = ex.n_params();
@@ -100,6 +115,19 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   sampler.disengage_adaptation();
   for (int i = 0; i < cfg.samples; ++i) step(i, false, i % thin == 0);
   return draws;
+  };
+
+  const bool direct_seam = [] {
+    const char* e = std::getenv("STANLI_DIRECT_SEAM");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  if (direct_seam) {
+    stanli::adapt_diag_e_nuts_direct<ExecutorModel, rng_t> sampler(model,
+                                                                   rng);
+    return run_with(sampler);
+  }
+  stan::mcmc::adapt_diag_e_nuts<ExecutorModel, rng_t> sampler(model, rng);
+  return run_with(sampler);
 }
 
 std::vector<double> cmdstan_init_point(Executor& ex, uint32_t seed,
