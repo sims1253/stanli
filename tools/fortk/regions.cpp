@@ -36,6 +36,13 @@
 #include <stanli/optable.hpp>
 #include <stanli/walnuts.hpp>
 
+// fortk F-22 (ii): the lean NUTS sampling loop (default-off --lean).
+#include <stanli/direct_nuts.hpp>
+#include <stanli/model_adapter.hpp>
+#include <stan/callbacks/logger.hpp>
+#include <stan/services/util/create_rng.hpp>
+#include <stan/mcmc/sample.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -2850,6 +2857,497 @@ std::string run_stanc(const std::string& stan) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// fortk F-22 (ii): the lean NUTS sampling loop (--lean, default OFF).
+//
+// The F-22 (i) attribution of the remaining esnc transition (36,913
+// callgrind Ir at the F-17/F-19 tip) found it diffuse: Eigen state copies
+// 26.3% + cwise/dot kernels 17.6% + base_nuts tree glue 15.2%, none of it
+// reachable by another F-17-style byte-identity lever (the pre-stated
+// decision rule sent the session here). This driver replaces the SAMPLING
+// half of the loop with a flat-array mirror of the same algorithm: no
+// ps_point, no Eigen temporaries, no gradient wrapper — points are one
+// contiguous [q|p|g] block (a state copy is a single memcpy), momentum ops
+// are single-pass hand loops, and the potential-gradient call goes
+// executor-to-executor (params in, raw doubles out).
+//
+// Warmup runs through the UNCHANGED stock loop (stanli's
+// adapt_diag_e_nuts_direct with a verbatim replica of run_nuts's prologue:
+// same create_rng, same initialize, same DA + Welford windows), then hands
+// the frozen (stepsize, diag metric, evaluated chain state) to the lean
+// phase. Why not lean-from-start: adaptation correctness is the riskiest
+// thing to reimplement — a subtly wrong dual-averaging or window schedule
+// poisons every downstream draw, a far worse failure than a stock-speed
+// warmup — and starting the lean phase from exactly arm C's adapted state
+// makes the statistical gate a comparison of the sampling loop alone.
+//
+// NOT bitwise with arm C, by charter: hand loops vs Eigen kernels differ
+// in last-ulp accumulation, which flips multinomial else-branches and
+// reorders the draw stream. The gate is statistical equivalence (ESS,
+// R-hat, divergences, 3 seeds) plus wall and Ir. RNG protocol mirrors
+// stock's conditional draw sites (uniforms only where stock draws them),
+// same distributions, same element order.
+// ---------------------------------------------------------------------------
+namespace fortk_f22 {
+
+// Verbatim replica of runtime/src/initialize.hpp's initialize_point with
+// FixedInitPolicy::Validate — the header is src-local so the tool cannot
+// include it; the body is copied statement for statement (same
+// distribution type, same draw order, same acceptance) so the warmup half
+// is byte-identical to run_nuts's.
+template <typename RNG>
+void lean_initialize_point(stanli::Executor& ex, RNG& rng, double radius,
+                           const double* init, double* q) {
+  const int64_t n = ex.n_params();
+  for (int64_t i = 0; i < n; ++i) q[i] = 0.0;
+  const bool fixed = init != nullptr || radius == 0.0;
+  if (init != nullptr)
+    for (int64_t i = 0; i < n; ++i) q[i] = init[i];
+  std::vector<double> grad((size_t)n);
+  const auto acceptable = [&] {
+    for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q[i];
+    try {
+      if (!std::isfinite(ex.forward_value_only())) return false;
+      if (!std::isfinite(ex.gradient(grad.data()))) return false;
+      for (int64_t i = 0; i < n; ++i)
+        if (!std::isfinite(grad[(size_t)i])) return false;
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+  if (fixed) {
+    if (acceptable()) return;
+  } else {
+    boost::random::uniform_real_distribution<double> dist(-radius, radius);
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      for (int64_t i = 0; i < n; ++i) q[i] = dist(rng);
+      if (acceptable()) return;
+    }
+  }
+  throw std::runtime_error(
+      "initialization failed: no draw in 100 attempts had finite log "
+      "density and gradient");
+}
+
+struct LeanNuts {
+  int64_t n;
+  stanli::Executor& ex;
+  stan::rng_t& rng;
+  // Stock's distributions and element/draw order (base_hmc's
+  // boost::uniform_01<BaseRNG&>, diag_e_metric's variate_generator over
+  // boost::normal_distribution).
+  boost::uniform_01<stan::rng_t&> unif;
+  boost::variate_generator<stan::rng_t&, boost::normal_distribution<>> norm;
+  const double* inv_m;  // frozen diagonal metric
+  double eps;
+  int max_depth;
+  bool divergent = false;
+
+  // Arena: every point is one contiguous [q|p|g] block; every vector is n
+  // doubles. One allocation, laid out once; nothing in the hot path
+  // constructs or frees anything.
+  std::vector<double> arena_;
+  double *W, *z_fwd, *z_bck, *z_sample, *z_propose;  // point blocks
+  double *d_zpf;                                      // per-depth points
+  double *rho, *rho_f, *rho_b, *rho_ext;
+  double *p_ff, *ps_ff, *p_fb, *ps_fb, *p_bf, *ps_bf, *p_bb, *ps_bb;
+  double *d_pi, *d_psi, *d_ri, *d_pf, *d_psf, *d_rf, *d_rs;  // per-depth
+  double W_V = 0, fwd_V = 0, bck_V = 0, sample_V = 0, prop_V = 0;
+  std::vector<double> d_zpf_V;
+
+  LeanNuts(stanli::Executor& ex_in, stan::rng_t& rng_in, int64_t n_in,
+           const double* inv_m_in, double eps_in, int max_depth_in)
+      : n(n_in), ex(ex_in), rng(rng_in), unif(rng_in),
+        norm(rng_in, boost::normal_distribution<>()), inv_m(inv_m_in),
+        eps(eps_in), max_depth(max_depth_in) {
+    const int64_t nb = 3 * n, slots = max_depth + 1;
+    int64_t off = 0;
+    const auto take = [&](int64_t cnt) {
+      const int64_t o = off;
+      off += cnt;
+      return o;
+    };
+    // Order matters only to the layout, not the math.
+    const int64_t oW = take(nb), ofwd = take(nb), obck = take(nb),
+                  osample = take(nb), oprop = take(nb),
+                  ozpf = take(nb * slots);
+    const int64_t orho = take(n), orhof = take(n), orhob = take(n),
+                  orext = take(n);
+    const int64_t off_ff = take(n), ops_ff = take(n), off_fb = take(n),
+                  ops_fb = take(n), off_bf = take(n), ops_bf = take(n),
+                  off_bb = take(n), ops_bb = take(n);
+    const int64_t opi = take(n * slots), opsi = take(n * slots),
+                  ori = take(n * slots), opf = take(n * slots),
+                  opsf = take(n * slots), orf = take(n * slots),
+                  ors = take(n * slots);
+    arena_.assign((size_t)off, 0.0);
+    double* a = arena_.data();
+    W = a + oW; z_fwd = a + ofwd; z_bck = a + obck; z_sample = a + osample;
+    z_propose = a + oprop; d_zpf = a + ozpf;
+    rho = a + orho; rho_f = a + orhof; rho_b = a + orhob;
+    rho_ext = a + orext;
+    p_ff = a + off_ff; ps_ff = a + ops_ff; p_fb = a + off_fb;
+    ps_fb = a + ops_fb; p_bf = a + off_bf; ps_bf = a + ops_bf;
+    p_bb = a + off_bb; ps_bb = a + ops_bb;
+    d_pi = a + opi; d_psi = a + opsi; d_ri = a + ori; d_pf = a + opf;
+    d_psf = a + opsf; d_rf = a + orf; d_rs = a + ors;
+    d_zpf_V.assign((size_t)slots, 0.0);
+  }
+
+  inline double* pt_q(double* blk) { return blk; }
+  inline double* pt_p(double* blk) { return blk + n; }
+  inline double* pt_g(double* blk) { return blk + 2 * n; }
+
+  inline void copy_pt(double* dst, double& dst_V, const double* src,
+                      double src_V) {
+    std::memcpy(dst, src, sizeof(double) * (size_t)(3 * n));
+    dst_V = src_V;
+  }
+
+  // Potential-gradient at the working point's q, executor-to-executor.
+  // W's g block stores dlogp/dq (raw executor gradient); kicks ADD
+  // eps*g, which is bit-identical to stock's p -= eps * (-grad) and skips
+  // the negation pass. Domain error => V = +inf with a zero gradient
+  // (stock's divergence semantics on this seam).
+  inline void eval_pot() {
+    double* q = pt_q(W);
+    double* g = pt_g(W);
+    std::memcpy(ex.params_data(), q, sizeof(double) * (size_t)n);
+    double value;
+    try {
+      value = ex.gradient(g);
+      W_V = -value;
+    } catch (const std::exception&) {
+      for (int64_t i = 0; i < n; ++i) g[i] = 0.0;
+      W_V = std::numeric_limits<double>::infinity();
+    }
+  }
+
+  // T + V at the working point.
+  inline double H_working() {
+    const double* p = pt_p(W);
+    double t = 0;
+    for (int64_t i = 0; i < n; ++i) t += p[i] * (inv_m[i] * p[i]);
+    return 0.5 * t + W_V;
+  }
+
+  inline double dot(const double* a, const double* b) {
+    double t = 0;
+    for (int64_t i = 0; i < n; ++i) t += a[i] * b[i];
+    return t;
+  }
+
+  // compute_criterion(p_sharp_minus, p_sharp_plus, rho): stock checks the
+  // plus end first with short-circuit — mirrored.
+  inline bool crit(const double* ps_minus, const double* ps_plus,
+                   const double* r) {
+    return dot(ps_plus, r) > 0 && dot(ps_minus, r) > 0;
+  }
+
+  inline double lse(double a, double b) {
+    return stan::math::log_sum_exp(a, b);
+  }
+
+  // One leapfrog step of the working point (sign already folded into
+  // eps). base_leapfrog::evolve passes 0.5*epsilon to BOTH kicks — the
+  // half factor lives in the caller, not the kick.
+  inline void leapfrog(double eps_signed) {
+    const double half = 0.5 * eps_signed;
+    double* q = pt_q(W);
+    double* p = pt_p(W);
+    double* g = pt_g(W);
+    for (int64_t i = 0; i < n; ++i) p[i] += half * g[i];
+    for (int64_t i = 0; i < n; ++i)
+      q[i] += eps_signed * (inv_m[i] * p[i]);
+    eval_pot();
+    for (int64_t i = 0; i < n; ++i) p[i] += half * g[i];
+  }
+
+  // build_tree over flat slots. Vector arguments are pointers into the
+  // arena (transition-level or per-depth); point arguments are blocks.
+  bool build_tree(int depth, double* z_prop, double& z_prop_V,
+                  double* ps_beg, double* ps_end, double* r,
+                  double* p_beg_out, double* p_end_out, double H0,
+                  double sign, int& n_leapfrog, double& log_sum_weight,
+                  double& sum_metro) {
+    if (depth == 0) {
+      leapfrog(sign * eps);
+      ++n_leapfrog;
+      double h = H_working();
+      if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
+      if ((h - H0) > 1000.0) divergent = true;
+      log_sum_weight = lse(log_sum_weight, H0 - h);
+      if (H0 - h > 0)
+        sum_metro += 1;
+      else
+        sum_metro += std::exp(H0 - h);
+      copy_pt(z_prop, z_prop_V, W, W_V);
+      const double* p = pt_p(W);
+      for (int64_t i = 0; i < n; ++i) ps_beg[i] = inv_m[i] * p[i];
+      std::memcpy(ps_end, ps_beg, sizeof(double) * (size_t)n);
+      for (int64_t i = 0; i < n; ++i) r[i] += p[i];
+      std::memcpy(p_beg_out, p, sizeof(double) * (size_t)n);
+      std::memcpy(p_end_out, p, sizeof(double) * (size_t)n);
+      return !divergent;
+    }
+    const int64_t n64 = n;
+    double* p_init_end = d_pi + depth * n64;
+    double* ps_init_end = d_psi + depth * n64;
+    double* rho_init = d_ri + depth * n64;
+    for (int64_t i = 0; i < n; ++i) rho_init[i] = 0.0;
+    double lsw_init = -std::numeric_limits<double>::infinity();
+    bool valid_init = build_tree(depth - 1, z_prop, z_prop_V, ps_beg,
+                                 ps_init_end, rho_init, p_beg_out, p_init_end,
+                                 H0, sign, n_leapfrog, lsw_init, sum_metro);
+    if (!valid_init) return false;
+
+    double* z_prop_final = d_zpf + depth * (3 * n64);
+    double& zpf_V = d_zpf_V[(size_t)depth];
+    copy_pt(z_prop_final, zpf_V, W, W_V);
+    double* p_final_beg = d_pf + depth * n64;
+    double* ps_final_beg = d_psf + depth * n64;
+    double* rho_final = d_rf + depth * n64;
+    for (int64_t i = 0; i < n; ++i) rho_final[i] = 0.0;
+    double lsw_final = -std::numeric_limits<double>::infinity();
+    bool valid_final = build_tree(depth - 1, z_prop_final, zpf_V,
+                                  ps_final_beg, ps_end, rho_final, p_final_beg,
+                                  p_end_out, H0, sign, n_leapfrog, lsw_final,
+                                  sum_metro);
+    if (!valid_final) return false;
+
+    double lsw_sub = lse(lsw_init, lsw_final);
+    log_sum_weight = lse(log_sum_weight, lsw_sub);
+    if (lsw_final > lsw_sub) {
+      copy_pt(z_prop, z_prop_V, z_prop_final, zpf_V);
+    } else {
+      double accept_prob = std::exp(lsw_final - lsw_sub);
+      if (unif() < accept_prob)
+        copy_pt(z_prop, z_prop_V, z_prop_final, zpf_V);
+    }
+    double* rho_sub = d_rs + depth * n64;
+    for (int64_t i = 0; i < n; ++i) rho_sub[i] = rho_init[i] + rho_final[i];
+    for (int64_t i = 0; i < n; ++i) r[i] += rho_sub[i];
+    bool persist = crit(ps_beg, ps_end, rho_sub);
+    for (int64_t i = 0; i < n; ++i)
+      rho_sub[i] = rho_init[i] + p_final_beg[i];
+    persist &= crit(ps_beg, ps_final_beg, rho_sub);
+    for (int64_t i = 0; i < n; ++i)
+      rho_sub[i] = rho_final[i] + p_init_end[i];
+    persist &= crit(ps_init_end, ps_end, rho_sub);
+    return persist;
+  }
+
+  struct TransitionOut {
+    double lp, accept, energy;
+    int depth, n_leapfrog;
+    bool divergent;
+  };
+
+  // Mirror of base_nuts::transition for the frozen-metric phase. The
+  // working point's (q, V, g) is CONSISTENT on entry (carried from the
+  // previous transition's z_sample — the C.1 endpoint-threading invariant,
+  // maintained directly) and on exit (z_sample's triple copied back).
+  void transition(TransitionOut& o) {
+    double* p = pt_p(W);
+    for (int64_t i = 0; i < n; ++i)
+      p[i] = norm() / std::sqrt(inv_m[i]);
+
+    copy_pt(z_fwd, fwd_V, W, W_V);
+    copy_pt(z_bck, bck_V, z_fwd, fwd_V);
+    copy_pt(z_sample, sample_V, z_fwd, fwd_V);
+    copy_pt(z_propose, prop_V, z_fwd, fwd_V);
+
+    for (int64_t i = 0; i < n; ++i) p_ff[i] = p[i];
+    for (int64_t i = 0; i < n; ++i) ps_ff[i] = inv_m[i] * p[i];
+    std::memcpy(p_fb, p_ff, sizeof(double) * (size_t)n);
+    std::memcpy(ps_fb, ps_ff, sizeof(double) * (size_t)n);
+    std::memcpy(p_bf, p_ff, sizeof(double) * (size_t)n);
+    std::memcpy(ps_bf, ps_ff, sizeof(double) * (size_t)n);
+    std::memcpy(p_bb, p_ff, sizeof(double) * (size_t)n);
+    std::memcpy(ps_bb, ps_ff, sizeof(double) * (size_t)n);
+    std::memcpy(rho, p, sizeof(double) * (size_t)n);
+
+    double log_sum_weight = 0;
+    double H0 = H_working();
+    int n_leapfrog = 0;
+    double sum_metro = 0;
+    int depth = 0;
+    divergent = false;
+
+    while (depth < max_depth) {
+      for (int64_t i = 0; i < n; ++i) rho_f[i] = 0.0;
+      for (int64_t i = 0; i < n; ++i) rho_b[i] = 0.0;
+      bool valid_subtree = false;
+      double lsw_sub = -std::numeric_limits<double>::infinity();
+
+      if (unif() > 0.5) {
+        copy_pt(W, W_V, z_fwd, fwd_V);
+        std::memcpy(rho_b, rho, sizeof(double) * (size_t)n);
+        std::memcpy(p_bf, p_ff, sizeof(double) * (size_t)n);
+        std::memcpy(ps_bf, ps_ff, sizeof(double) * (size_t)n);
+        valid_subtree = build_tree(depth, z_propose, prop_V, ps_fb, ps_ff,
+                                   rho_f, p_fb, p_ff, H0, 1, n_leapfrog,
+                                   lsw_sub, sum_metro);
+        copy_pt(z_fwd, fwd_V, W, W_V);
+      } else {
+        copy_pt(W, W_V, z_bck, bck_V);
+        std::memcpy(rho_f, rho, sizeof(double) * (size_t)n);
+        std::memcpy(p_fb, p_bb, sizeof(double) * (size_t)n);
+        std::memcpy(ps_fb, ps_bb, sizeof(double) * (size_t)n);
+        valid_subtree = build_tree(depth, z_propose, prop_V, ps_bf, ps_bb,
+                                   rho_b, p_bf, p_bb, H0, -1, n_leapfrog,
+                                   lsw_sub, sum_metro);
+        copy_pt(z_bck, bck_V, W, W_V);
+      }
+      if (!valid_subtree) break;
+      ++depth;
+
+      if (lsw_sub > log_sum_weight) {
+        copy_pt(z_sample, sample_V, z_propose, prop_V);
+      } else {
+        double accept_prob = std::exp(lsw_sub - log_sum_weight);
+        if (unif() < accept_prob)
+          copy_pt(z_sample, sample_V, z_propose, prop_V);
+      }
+      log_sum_weight = lse(log_sum_weight, lsw_sub);
+
+      for (int64_t i = 0; i < n; ++i) rho[i] = rho_b[i] + rho_f[i];
+      bool persist = crit(ps_bb, ps_ff, rho);
+      for (int64_t i = 0; i < n; ++i) rho_ext[i] = rho_b[i] + p_fb[i];
+      persist &= crit(ps_bb, ps_fb, rho_ext);
+      for (int64_t i = 0; i < n; ++i) rho_ext[i] = rho_f[i] + p_bf[i];
+      persist &= crit(ps_bf, ps_ff, rho_ext);
+      if (!persist) break;
+    }
+
+    // Epilogue: the chain state becomes z_sample (q, V, g — and p, for
+    // the energy report). The next transition carries the triple.
+    copy_pt(W, W_V, z_sample, sample_V);
+    {
+      const double* ps = pt_p(z_sample);
+      double t = 0;
+      for (int64_t i = 0; i < n; ++i) t += ps[i] * (inv_m[i] * ps[i]);
+      o.energy = 0.5 * t + sample_V;
+    }
+    o.lp = -sample_V;
+    o.accept = sum_metro / (double)n_leapfrog;
+    o.depth = depth;
+    o.n_leapfrog = n_leapfrog;
+    o.divergent = divergent;
+  }
+
+  // Seed the phase from the frozen warmup state (q, V, g consistent).
+  void seed(const double* q_in, const double* g_in, double V_in) {
+    std::memcpy(pt_q(W), q_in, sizeof(double) * (size_t)n);
+    std::memcpy(pt_g(W), g_in, sizeof(double) * (size_t)n);
+    W_V = V_in;
+  }
+};
+
+struct LeanResult {
+  std::vector<std::vector<double>> draws;
+  stanli::SamplerStats stats;
+  double warmup_s = 0, lean_s = 0, eps_frozen = 0;
+  int64_t n_divergent = 0;
+  double sum_accept = 0, sum_depth = 0, sum_leapfrog = 0;
+};
+
+// The full lean arm: stock warmup (byte-identical to run_nuts's) + lean
+// sampling. Same draw/stats contract as stanli::run_nuts.
+LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
+  using rng_t = stan::rng_t;
+  LeanResult res;
+  stanli::ExecutorModel model(ex);
+  rng_t rng = stan::services::util::create_rng(cfg.seed, cfg.chain_id);
+  stan::callbacks::logger logger;
+  const int64_t n = ex.n_params();
+
+  const double tw0 = now_s();
+  Eigen::VectorXd q(n);
+  lean_initialize_point(ex, rng, cfg.init_radius, cfg.init, q.data());
+  stanli::adapt_diag_e_nuts_direct<stanli::ExecutorModel, rng_t> sampler(
+      model, rng);
+  sampler.seed(q);
+  sampler.init_stepsize(logger);
+  sampler.set_stepsize_jitter(0.0);
+  sampler.get_stepsize_adaptation().set_mu(
+      std::log(10.0 * sampler.get_nominal_stepsize()));
+  sampler.get_stepsize_adaptation().set_delta(cfg.delta);
+  sampler.set_max_depth(cfg.max_depth);
+  sampler.set_window_params(cfg.warmup, 75, 50, 25, logger);
+  sampler.engage_adaptation();
+  stan::mcmc::sample s(q, 0, 0);
+  const int thin = cfg.thin > 0 ? cfg.thin : 1;
+  std::vector<double> sp;
+  for (int i = 0; i < cfg.warmup; ++i) {
+    s = sampler.transition(s, logger);
+    if (cfg.save_warmup && (i % thin == 0)) {
+      s.cont_params(q);
+      res.draws.emplace_back(q.data(), q.data() + n);
+      sp.clear();
+      sampler.get_sampler_params(sp);
+      res.stats.rows.push_back(
+          {s.log_prob(), s.accept_stat(), sp.size() > 0 ? sp[0] : 0.0,
+           sp.size() > 1 ? sp[1] : 0.0, sp.size() > 2 ? sp[2] : 0.0,
+           sp.size() > 3 ? sp[3] : 0.0, sp.size() > 4 ? sp[4] : 0.0});
+    }
+  }
+  sampler.disengage_adaptation();
+  res.warmup_s = now_s() - tw0;
+
+  // Frozen adapted state: stepsize, diagonal metric, and the consistent
+  // (q, V, g) triple the stock sampler leaves in its working point.
+  const double eps = sampler.get_nominal_stepsize();
+  res.eps_frozen = eps;
+  const auto& z = sampler.z();
+  std::vector<double> inv_m(z.inv_e_metric_.data(),
+                            z.inv_e_metric_.data() + n);
+  // The stock sampler's g is negated executor gradient; the lean loop
+  // stores the RAW gradient (kicks add), so negate on handoff.
+  std::vector<double> g_raw((size_t)n);
+  for (int64_t i = 0; i < n; ++i) g_raw[(size_t)i] = -z.g(i);
+  std::vector<double> q0(z.q.data(), z.q.data() + n);
+
+  const double tl0 = now_s();
+  LeanNuts lean(ex, rng, n, inv_m.data(), eps, cfg.max_depth);
+  lean.seed(q0.data(), g_raw.data(), z.V);
+  LeanNuts::TransitionOut o;
+  for (int i = 0; i < cfg.samples; ++i) {
+    lean.transition(o);
+    res.sum_accept += o.accept;
+    res.sum_depth += o.depth;
+    res.sum_leapfrog += o.n_leapfrog;
+    if (o.divergent) ++res.n_divergent;
+    if (i % thin == 0) {
+      res.draws.emplace_back(lean.pt_q(lean.W), lean.pt_q(lean.W) + n);
+      res.stats.rows.push_back({o.lp, o.accept, eps, (double)o.depth,
+                                (double)o.n_leapfrog,
+                                o.divergent ? 1.0 : 0.0, o.energy});
+    }
+  }
+  res.lean_s = now_s() - tl0;
+  return res;
+}
+
+}  // namespace fortk_f22
+
+// F-20 instrument, in-branch: uniquely-named noinline wrappers so
+// callgrind --toggle-collect selects exactly one sampling run (the
+// lambda-name pitfall is why the names must be unique and bare '*run_nuts*'
+// must never be used).
+__attribute__((noinline)) static std::vector<std::vector<double>>
+cg_sample_run(stanli::Executor& ex, const stanli::NutsConfig& cfg,
+              stanli::SamplerStats* st) {
+  return stanli::run_nuts(ex, cfg, st);
+}
+
+__attribute__((noinline)) static fortk_f22::LeanResult cg_lean_run(
+    stanli::Executor& ex, const stanli::NutsConfig& cfg) {
+  return fortk_f22::run_lean_nuts(ex, cfg);
+}
+
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -2878,6 +3376,7 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
+                 "[--lean] [--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -2902,6 +3401,9 @@ int main(int argc, char** argv) {
   int sample_fits = 0;
   int fits_chains = 4;
   std::string sample_sampler = "nuts";
+  // F-22 (ii): --lean (default off) + --sample-arm (default both).
+  bool sample_lean = false;
+  int sample_arm = -1;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
   // run's seed separately so sibling chain processes (different --seed each)
@@ -2950,6 +3452,17 @@ int main(int argc, char** argv) {
     // R-hat convention).
     else if (a == "--fits" && i + 1 < argc) sample_fits = std::stoi(argv[++i]);
     else if (a == "--chains" && i + 1 < argc) fits_chains = std::stoi(argv[++i]);
+    // F-22 plumbing (pre-registered): --lean runs the sampling half of the
+    // nuts arm through the lean driver (stock warmup, then flat-array
+    // loop); --sample-arm restricts --sample to one executor (1 = fused
+    // only) so callgrind runs do not trace the other arm. Both default to
+    // off and neither changes any default-path byte.
+    else if (a == "--lean") sample_lean = true;
+    else if (a == "--sample-arm" && i + 1 < argc) {
+      sample_arm = std::stoi(argv[++i]);
+      if (sample_arm != 0 && sample_arm != 1)
+        reject("--sample-arm must be 0 or 1");
+    }
     else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3828,17 +4341,29 @@ int main(int argc, char** argv) {
     const int64_t g0_pre = ex0.n_grad_evals();
     const int64_t h0_pre = ex0.n_endpoint_cache_hits();
     const double t_ex0_sample = [&] {
+      if (sample_arm == 1) return 0.0;  // F-22: fused-arm-only run
       const double t0s = now_s();
-      d0 = stanli::run_nuts(ex0, cfg, &st0);
+      d0 = cg_sample_run(ex0, cfg, &st0);
       return now_s() - t0s;
     }();
     const int64_t g0 = ex0.n_grad_evals() - g0_pre;
     const int64_t h0 = ex0.n_endpoint_cache_hits() - h0_pre;
     const int64_t g1_pre = ex1.n_grad_evals();
     const int64_t h1_pre = ex1.n_endpoint_cache_hits();
+    // F-22 (ii): the lean arm swaps the ex1 sampler run for the lean
+    // driver (stock warmup + lean sampling) inside the noinline wrapper
+    // the callgrind toggle selects. Everything downstream (bitwise
+    // comparison machinery, CSV, walls) is unchanged.
+    fortk_f22::LeanResult lean_res;
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
-      d1 = stanli::run_nuts(ex1, cfg, &st1);
+      if (sample_lean) {
+        lean_res = cg_lean_run(ex1, cfg);
+        d1 = lean_res.draws;
+        st1 = lean_res.stats;
+      } else {
+        d1 = cg_sample_run(ex1, cfg, &st1);
+      }
       return now_s() - t0s;
     }();
     const int64_t g1 = ex1.n_grad_evals() - g1_pre;
@@ -3878,7 +4403,7 @@ int main(int argc, char** argv) {
                 "divergences=%d/%d\n",
                 cfg.seed, sample_w, sample_s, d0.size(), d1.size(),
                 bitwise ? "YES" : "NO", maxd, ndiff, lp_maxd, div0, div1);
-    if (!bitwise) {
+    if (!bitwise && !sample_lean && sample_arm < 0) {
       // Statistical equivalence: same-seed chains diverge through chaotic
       // amplification of last-bit lp differences, so compare as independent
       // chains from the same posterior — per-coordinate z-scores of the
@@ -3927,6 +4452,20 @@ int main(int argc, char** argv) {
     std::printf("SAMPLE_WALL sampler=nuts seed=%u chain_id=%d "
                 "exec0_s=%.6f exec1_s=%.6f\n",
                 cfg.seed, cfg.chain_id, t_ex0_sample, t_ex1_sample);
+    // F-22 (ii): lean-arm diagnostics — the warmup/lean split, the phase
+    // walls, per-draw averages over SAMPLING transitions, divergences.
+    if (sample_lean) {
+      const double nd = (double)cfg.samples;
+      std::printf("LEAN_WALL warmup_s=%.6f lean_s=%.6f total_s=%.6f\n",
+                  lean_res.warmup_s, lean_res.lean_s, t_ex1_sample);
+      std::printf("LEAN_STATS sampler=lean seed=%u chain_id=%d draws=%zu "
+                  "eps_frozen=%.6g accept_mean=%.4f depth_mean=%.3f "
+                  "leapfrog_mean=%.3f divergent=%lld\n",
+                  cfg.seed, cfg.chain_id, d1.size(), lean_res.eps_frozen,
+                  lean_res.sum_accept / nd, lean_res.sum_depth / nd,
+                  lean_res.sum_leapfrog / nd,
+                  (long long)lean_res.n_divergent);
+    }
     // F-8 plumbing: fused (ex1) draws CSV, constrained columns via the
     // model's views — same production path stanli_run uses (params in,
     // forward-only, read view slots).
