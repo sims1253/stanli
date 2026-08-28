@@ -64,6 +64,16 @@ struct WalnutsConfig {
   // for the frozen step's scale (research_sota: the target statistic
   // itself is a design choice).
   double step_accept_rate_target = 0.8;
+  // F-21: multiplier on the step size at freeze (1.0 = off, the
+  // original as-is behavior). Warmup's Adam still converges on the
+  // honest target; the scale is applied post-freeze only, where the
+  // optimizer can no longer absorb it. The joint (target, step-scale)
+  // re-tune lever: the target and the statistic's noise level are a
+  // coupled calibration, so repairing one without re-tuning the other
+  // lands the frozen step at a scale the target was never calibrated
+  // for (F-11.2: denoised 0.057 vs stock 0.22, ESS/draw up at 1.5-3.5x
+  // wall).
+  double step_freeze_multiplier = 1.0;
 };
 
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.

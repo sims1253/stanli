@@ -2863,7 +2863,7 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N] "
                  "[--w-chop W] [--w-clip-k K] [--w-var-floor F] "
                  "[--w-shrink-kappa K] [--w-smooth S] [--w-batch N] "
-                 "[--w-decay D]] "
+                 "[--w-decay D] [--w-accept A] [--w-step-mult K]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
                  "[--profile] [--inspect] [--skip-cache]\n");
@@ -2901,6 +2901,8 @@ int main(int argc, char** argv) {
   int w_chop = 0, w_batch = 1;
   double w_clip_k = 0.0, w_var_floor = 0.0, w_shrink_kappa = 0.0, w_smooth = 0.0;
   double w_decay = 0.5, w_accept = 0.8;
+  // F-21 (pre-registered): frozen-step multiplier (1.0 = off, stock).
+  double w_step_mult = 1.0;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -2953,6 +2955,7 @@ int main(int argc, char** argv) {
     else if (a == "--w-batch" && i + 1 < argc) w_batch = std::stoi(argv[++i]);
     else if (a == "--w-decay" && i + 1 < argc) w_decay = std::stod(argv[++i]);
     else if (a == "--w-accept" && i + 1 < argc) w_accept = std::stod(argv[++i]);
+    else if (a == "--w-step-mult" && i + 1 < argc) w_step_mult = std::stod(argv[++i]);
     else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3767,6 +3770,7 @@ int main(int argc, char** argv) {
       cfgw.step_batch_stride = w_batch;
       cfgw.step_learn_rate_decay = w_decay;
       cfgw.step_accept_rate_target = w_accept;
+      cfgw.step_freeze_multiplier = w_step_mult;
       stanli::SamplerStats stw;
       const double tw0 = now_s();
       auto dw = stanli::run_walnuts(ex1, cfgw, &stw);
@@ -3777,11 +3781,13 @@ int main(int argc, char** argv) {
                   "draws=%zu divergences=%d(n/a-NaN)\n",
                   cfgw.seed, sample_w, sample_s, dw.size(), divw);
       std::printf("SAMPLE_W_ADAPT walnuts chop=%d clip_k=%g var_floor=%g "
-                  "shrink_kappa=%g smooth=%g batch=%d decay=%g accept=%g\n",
+                  "shrink_kappa=%g smooth=%g batch=%d decay=%g accept=%g "
+                  "step_mult=%g\n",
                   cfgw.mass_window, cfgw.mass_score_clip_k,
                   cfgw.mass_var_floor, cfgw.mass_shrink_kappa,
                   cfgw.mass_additive_smoothing, cfgw.step_batch_stride,
-                  cfgw.step_learn_rate_decay, cfgw.step_accept_rate_target);
+                  cfgw.step_learn_rate_decay, cfgw.step_accept_rate_target,
+                  cfgw.step_freeze_multiplier);
       std::printf("SAMPLE_WALL sampler=walnuts seed=%u chain_id=%d "
                   "exec1_s=%.6f exec0_s=nan\n",
                   cfgw.seed, cfgw.chain_id, tw1);
@@ -3805,6 +3811,14 @@ int main(int argc, char** argv) {
           << ",smooth=" << cfgw.mass_additive_smoothing
           << ",batch=" << cfgw.step_batch_stride
           << ",decay=" << cfgw.step_learn_rate_decay << ")"
+          // step_mult is appended ONLY when it differs from 1.0 so the
+          // default path's CSV stays byte-identical to the pre-F-21
+          // build (default-off discipline, gate (d)).
+          << (cfgw.step_freeze_multiplier != 1.0
+                  ? ",f21(step_mult=" + std::to_string(
+                                        cfgw.step_freeze_multiplier) +
+                        ")"
+                  : "")
           << "\n";
         f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"
              "divergent__,energy__";

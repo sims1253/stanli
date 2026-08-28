@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <random>
 #include <string>
 #include <vector>
@@ -262,9 +263,81 @@ int main() {
            a.mass_additive_smoothing() == b.mass_additive_smoothing());
     expect("off == stock stride",
            a.step_batch_stride() == b.step_batch_stride());
+    // F-21: the freeze multiplier defaults to 1 = off everywhere.
+    expect("off == stock freeze multiplier",
+           a.step_freeze_multiplier() == b.step_freeze_multiplier());
     // The wired default must be OFF (upstream's dead 1e-5 value is not
     // silently activated by wiring the knob).
     expect("wired smoothing default 0", a.mass_additive_smoothing() == 0.0);
+  }
+
+  // ---- 10. F-21 frozen-step multiplier: post-freeze only ------------
+  // Two AdaptiveWalnuts runs from the SAME seed and config except the
+  // freeze multiplier: (i) the warmup draw sequences must be
+  // bit-identical (the knob provably does not touch warmup -- the
+  // optimizer must keep seeing the trajectories it steers); (ii) the
+  // frozen sampler's macro time must be exactly K x; (iii) the
+  // reported warmup-complete step is the scaled one.
+  {
+    struct GaussLogpGrad {
+      void operator()(const Eigen::VectorXd& x, double& lp,
+                      Eigen::VectorXd& grad) const {
+        lp = -0.5 * x.squaredNorm();
+        grad = -x;
+      }
+    };
+    struct Recorder {
+      std::vector<double> warm_draws;
+      double complete_step = -1.0;
+      int samples = 0;
+      void on_warmup(const Eigen::VectorXd& q, double, double,
+                     const Eigen::VectorXd&) {
+        warm_draws.push_back(q[0]);
+      }
+      void on_warmup_complete(double step, const Eigen::VectorXd&) {
+        complete_step = step;
+      }
+      void on_sample(const Eigen::VectorXd&, double) { ++samples; }
+      void on_logp_exception(const Eigen::VectorXd&,
+                             const std::exception&) noexcept {}
+    };
+    const auto run = [](double mult, Recorder& rec) {
+      std::mt19937_64 rng(20260826);
+      const Eigen::VectorXd q0 = Eigen::VectorXd::Zero(2);
+      const walnutpie::InitChainConfig init(1.0, q0,
+                                            Eigen::VectorXd::Ones(2));
+      const walnutpie::SamplingConfig samp =
+          walnutpie::SamplingConfigBuilder{}
+              .min_max_iter(50, 50)
+              .max_trajectory_doublings(4)
+              .build();
+      const walnutpie::WarmupConfig warm =
+          WarmupConfigBuilder{}
+              .min_max_iter(300, 300)
+              .step_batch_stride(10)
+              .step_freeze_multiplier(mult)
+              .build();
+      walnutpie::AdaptiveWalnuts<GaussLogpGrad, std::mt19937_64, Recorder>
+          adaptive(rng, rec, GaussLogpGrad{}, init, warm, samp);
+      for (int i = 0; i < 300; ++i) adaptive();
+      auto sampler = adaptive.sampler();
+      for (int i = 0; i < 50; ++i) sampler();
+      return sampler.macro_time();
+    };
+    Recorder r1, r4;
+    const double mt1 = run(1.0, r1);
+    const double mt4 = run(4.0, r4);
+    expect("mult: warmup untouched (draws identical)",
+           r1.warm_draws == r4.warm_draws);
+    expect("mult: frozen macro time scales by K",
+           mt4 == 4.0 * mt1);
+    expect("mult: reported complete step is scaled",
+           r4.complete_step == 4.0 * r1.complete_step);
+    expect("mult: both samplers produced draws",
+           r1.samples == 50 && r4.samples == 50);
+    // Default wiring: the knob is off at every level.
+    const walnutpie::WarmupConfig stock = stock_cfg(1000);
+    expect("mult default 1.0", stock.step_freeze_multiplier() == 1.0);
   }
 
   if (failures) {
