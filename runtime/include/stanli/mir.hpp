@@ -41,12 +41,15 @@ struct Expr {
     TernaryIf,
     EOr,
     EAnd,
+    Unsupported,
     // stanc3's eigh fusion emits `<target> = <tuple>.1` projections of an
     // eigendecompose_sym tuple; the 1-based component index rides lit_i.
     // Index 1 is the matrix (eigenvectors), 2 the vector (eigenvalues) --
-    // math's tuple(vectors, values) element order.
-    TupleProjection,
-    Unsupported
+    // math's tuple(vectors, values) element order. MUST stay AFTER
+    // Unsupported: portable-MIR v2 wire expression tags are Expr::Kind
+    // ordinals (tag 10 == Unsupported is the last decodable one), and this
+    // kind is produced only by the legacy-sexp reader, never the v2 wire.
+    TupleProjection
   } kind = Unsupported;
   std::string name;  // Var name or FunApp function name
   enum class Lib { StanLib, Internal, UserDefined } fn_lib = Lib::StanLib;
