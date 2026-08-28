@@ -667,7 +667,14 @@ constexpr bool exact_lp_build() {
   STANLI_TAIL_CDF_LIST(DENSITY)                   \
   STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
   STANLI_ORDERED_DENSITY_LIST(DENSITY)            \
-  STANLI_SCALAR_UNARY_LIST(UNARY)
+  STANLI_SCALAR_UNARY_LIST(UNARY)                 \
+  /* fortk lane (F-4): a fused region installed at load time by the      \
+     tools/fortk tier. Inert by default -- no lowering entry, no trait,  \
+     and no kernel registered unless the tool calls                      \
+     register_fortk_region_kernel(), so a graph built by compile_model   \
+     can never contain it. Appended after every list so no existing      \
+     opcode value shifts. */                                             \
+  PLAIN(OP_FORTK_REGION)
 
 enum Opcode : uint16_t {
   OP_NONE_ = 0,

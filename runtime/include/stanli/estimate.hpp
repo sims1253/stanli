@@ -118,6 +118,38 @@ struct PathfinderResult {
 PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
                                 const PathObserver& observe = {});
 
+// ---- Multi-path pathfinder ----------------------------------------------
+// Stan's own multi-path service (pathfinder_lbfgs_multi) parallelizes the
+// paths with real TBB, which this build stubs out, so it is not linkable.
+// The algorithm is sequential, though, and this runs it exactly: num_paths
+// single pathfinders at stride ids base.chain_id + 0..num_paths-1, their
+// lp-ratios pooled, PSIS-smoothed (stan::services::psis::psis_weights,
+// which is header-only here), and num_multi_draws indices resampled with
+// create_rng(base.seed, base.chain_id) over a discrete distribution on the
+// weights, sorted — the same generator multi hands it. What is lost is the
+// parallelism, not the statistics or the seed stream. Defaults mirror
+// CmdStan's method=pathfinder (num_paths 4, 1000 draws per path, 1000 PSIS
+// draws).
+struct MultiPathfinderConfig {
+  PathfinderConfig base;  // base.chain_id is the stride id (CmdStan's `id`)
+  int num_paths = 4;
+  int num_multi_draws = 1000;
+};
+
+struct MultiPathfinderResult {
+  // PSIS-resampled, unconstrained, one vector per draw — the orientation
+  // run_nuts returns and NutsConfig::init takes.
+  std::vector<std::vector<double>> draws;
+  double khat = 0;  // Pareto k of the pooled lp ratios (diagnostic)
+  int num_paths_ok = 0;
+  double elapsed_ms = 0;
+  int return_code = 0;
+  std::string message;
+};
+
+MultiPathfinderResult run_pathfinder_multi(Executor& ex,
+                                           const MultiPathfinderConfig& cfg);
+
 // Zhang & Stephens (2009) profile-likelihood fit of a generalized Pareto
 // to the largest min(0.2 S, 3 sqrt(S)) of `log_ratios`, returning the
 // shape. NaN when there are too few points to fit. This is the tail

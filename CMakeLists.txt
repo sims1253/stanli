@@ -540,6 +540,51 @@ target_link_libraries(dump_ops PRIVATE stanli)
 add_executable(dump_islands tools/dump_islands.cpp tests/tbb_stub.cpp)
 target_link_libraries(dump_islands PRIVATE stanli)
 
+# fortk T1 emitter (F-3 prototype): consumes compile_model()'s post-pass
+# Graph, emits one fused C99 forward+reverse sweep, compiles it with clang,
+# verifies against the Executor (T0 oracle) and benches kernel-only.
+# Additive lane tool; see the apin workspace logs/fortk-f3.md.
+add_executable(fortk_t1 tools/fortk/emit.cpp tests/tbb_stub.cpp)
+target_link_libraries(fortk_t1 PRIVATE stanli)
+find_program(FORTK_CLANG clang)
+if(FORTK_CLANG)
+  # glmy is a single normal_id_glm op with a PARAMETER outcome: exercises
+  # the GLM forward, the y-active partial, and propto handling. Gate is the
+  # same 1e-9 Executor-parity check the lane runs on the target models.
+  add_test(NAME fortk_t1_smoke
+           COMMAND fortk_t1 tests/fixtures/glmy.tmir.sexp
+                   tests/fixtures/glmy.json ${CMAKE_BINARY_DIR}/fortk_smoke
+                   --no-bench
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(fortk_t1_smoke PROPERTIES
+    PASS_REGULAR_EXPRESSION "GATE_CORRECTNESS=PASS")
+endif()
+
+# fortk T1-regions (F-4): carve maximal supported-op regions out of the
+# post-pass Graph, emit one fused forward+reverse pair per region, install
+# each as an OP_FORTK_REGION op (kernel registered at tool load through
+# register_kernel), and build the Executor from the rewritten Graph.
+# Additive lane tool; see the apin workspace logs/fortk-f4.md.
+add_executable(fortk_t1r tools/fortk/regions.cpp tests/tbb_stub.cpp)
+target_link_libraries(fortk_t1r PRIVATE stanli)
+# F-7 (T2): absolute path to the vendored vecmath.{h,c} kernels, so emitted
+# region code that #includes "vecmath.h" compiles with -I<dir> and links the
+# kernel TU into the same .so (FORTK_VECMATH_DIR env overrides at runtime).
+target_compile_definitions(fortk_t1r PRIVATE
+  FORTK_VECMATH_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tools/fortk")
+if(FORTK_CLANG)
+  # `es` is the centered eight-schools fixture: 8 supported ops -> 1 region,
+  # exercising CONSTRAIN_LOWER, MUL/ADD broadcast, recorder densities and
+  # the ADD_N contraction through a rewritten graph. Same 1e-9 gate.
+  add_test(NAME fortk_t1r_smoke
+           COMMAND fortk_t1r tests/fixtures/es.tmir.sexp
+                   tests/fixtures/es.json ${CMAKE_BINARY_DIR}/fortk_smoke_r
+                   --no-bench
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(fortk_t1r_smoke PROPERTIES
+    PASS_REGULAR_EXPRESSION "GATE_CORRECTNESS=PASS")
+endif()
+
 # Installable: the native sampler, the parity checker, the shared
 # library the language bindings load, and the headers a C++ caller
 # needs. `cmake --install build-rel --prefix ...` is the whole story;
