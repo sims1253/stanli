@@ -111,6 +111,11 @@ struct KernelCtx {
   double out_adj = 0;            // scalar-output ops
   Desc out_adj_vec{nullptr, 0};  // vector-output ops
   double out2_adj = 0;           // adjoint of the second output
+  // Adjoints of a vector-valued second output (OP_EIGENDECOMPOSE_SYM's
+  // eigenvalues slot). Null Desc unless the op has an out2; the cells are
+  // the out2 slot's region of the adjoint arena, so consumers' backwards
+  // accumulate there exactly as they do for ordinary slots.
+  Desc out2_adj_vec{nullptr, 0};
 };
 
 // Payload for OP_REJECT and OP_PRINT: the literal chunks of the message,

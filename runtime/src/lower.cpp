@@ -390,6 +390,11 @@ struct Lowering {
   Graph g;
   CompiledModel out;
   std::map<std::string, Val> scope;     // var -> value and logical view
+  // stanc3's eigh fusion declares a tuple holder whose components are the
+  // two outputs of one OP_EIGENDECOMPOSE_SYM op (vectors, values); the
+  // TupleProjection assignments that follow alias them by name through
+  // this map instead of creating slots or copy ops.
+  std::map<std::string, std::pair<Val, Val>> eigh_tuples;
   std::map<std::string, long> int_env;  // data int scalars
   std::map<int, IntRange> int_ranges;   // runtime integral slot provenance
   // Definite initialization proof for the target construction grammar.
@@ -1427,6 +1432,23 @@ struct Lowering {
           fail("unknown variable " + e.name);
         }
         return it->second;
+      }
+      case mir::Expr::TupleProjection: {
+        // Component of an eigendecompose_sym tuple: the (vectors, values)
+        // slot pair recorded at the tuple's assignment. No op and no copy
+        // -- the projection aliases the fused op's output directly, so the
+        // consumers read the op's slots and their adjoints accumulate in
+        // the op's out / out2 adjoint cells.
+        if (e.args.size() != 1 || e.args[0].kind != mir::Expr::Var)
+          fail("unsupported tuple projection", e.raw);
+        auto it = eigh_tuples.find(e.args[0].name);
+        if (it == eigh_tuples.end())
+          fail("tuple projection on " + e.args[0].name +
+                   ", which is not a lowered eigendecompose_sym tuple",
+               e.raw);
+        if (e.lit_i == 1) return it->second.first;  // eigenvectors (matrix)
+        if (e.lit_i == 2) return it->second.second;  // eigenvalues (vector)
+        fail("unsupported tuple projection index", e.raw);
       }
       case mir::Expr::Indexed: {
         // All-Single indices with compile-time values -> element read.
@@ -4867,6 +4889,21 @@ struct Lowering {
   void lower_stmt(const mir::Stmt& s) {
     switch (s.kind) {
       case mir::Stmt::Decl:
+        if (s.decl_type.base == "STuple") {
+          // The eigh fusion's tuple holder. No slot exists for the tuple
+          // itself: its components are the out/out2 pair of the
+          // OP_EIGENDECOMPOSE_SYM op emitted at the tuple's assignment and
+          // recorded in eigh_tuples for the TupleProjection assignments.
+          // Shadowing mirrors the ordinary declaration doctrine; an
+          // initialized tuple declaration has no lowering.
+          if (s.has_init)
+            fail("tuple declaration with initializer", s.raw);
+          scope.erase(s.decl_id);
+          decls.erase(s.decl_id);
+          td.env().erase(s.decl_id);
+          eigh_tuples.erase(s.decl_id);
+          return;
+        }
         if (s.read_transform) {
           lower_read_param(s);
         } else if (s.decl_type.base == "SInt") {
@@ -4933,6 +4970,33 @@ struct Lowering {
         }
         return;
       case mir::Stmt::Assignment: {
+        // stanc3's eigh fusion: `t = eigendecompose_sym(A)` followed by the
+        // two TupleProjection assignments. One op with two outputs --
+        // vectors to out (projection 1), eigenvalues to out2 (projection
+        // 2) -- replacing the two stock two-output-slot ops that each ran
+        // a full SelfAdjointEigenSolver. Only the whole-variable statement
+        // form the pass emits is understood; a nested call reaches the
+        // generic function lowering and fails loudly there.
+        if (s.lhs_idx.empty() && s.rhs.kind == mir::Expr::FunApp &&
+            s.rhs.fn_lib == mir::Expr::Lib::StanLib &&
+            s.rhs.name == "eigendecompose_sym") {
+          if (s.rhs.args.size() != 1)
+            fail("eigendecompose_sym arity", s.rhs.raw);
+          Val a = lower_expr(s.rhs.args[0]);
+          if (!is_matrix(a.si))
+            fail("eigendecompose_sym: needs a matrix", s.rhs.raw);
+          if (a.si.rows != a.si.cols)
+            fail("eigendecompose_sym: needs a square matrix", s.rhs.raw);
+          const int64_t n = a.si.rows;
+          const int wslot = add_slot(n, false);
+          Val v = emit_value(OP_EIGENDECOMPOSE_SYM, {a}, n * n,
+                             matrix_view(n, n), {(int)n}, wslot);
+          // The values slot keeps the vector view the stock
+          // eigenvalues_sym lowering stamps; consumers' require_binding
+          // against the original declarations cross-checks both.
+          eigh_tuples[s.lhs] = {v, Val{wslot, a.autodiff, view_of("UVector")}};
+          return;
+        }
         if (s.lhs_idx.empty() && int_locals.count(s.lhs)) {
           if (in_write_array && runtime_int_binding(s.rhs)) {
             Val rhs = lower_expr(s.rhs);

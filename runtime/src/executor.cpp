@@ -279,6 +279,8 @@ KernelCtx Executor::make_ctx_(const Op& op, const std::vector<char>& written,
   if (op.out2 >= 0) {
     assert(adjoint_offsets[op.out2] >= 0);
     ctx.out2_adj = adjoints_[adjoint_offsets[op.out2]];
+    ctx.out2_adj_vec = Desc{adjoints_.data() + adjoint_offsets[op.out2],
+                            graph_.slots[op.out2].len};
   }
   return ctx;
 }

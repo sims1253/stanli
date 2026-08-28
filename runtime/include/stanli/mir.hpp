@@ -41,7 +41,15 @@ struct Expr {
     TernaryIf,
     EOr,
     EAnd,
-    Unsupported
+    Unsupported,
+    // stanc3's eigh fusion emits `<target> = <tuple>.1` projections of an
+    // eigendecompose_sym tuple; the 1-based component index rides lit_i.
+    // Index 1 is the matrix (eigenvectors), 2 the vector (eigenvalues) --
+    // math's tuple(vectors, values) element order. MUST stay AFTER
+    // Unsupported: portable-MIR v2 wire expression tags are Expr::Kind
+    // ordinals (tag 10 == Unsupported is the last decodable one), and this
+    // kind is produced only by the legacy-sexp reader, never the v2 wire.
+    TupleProjection
   } kind = Unsupported;
   std::string name;  // Var name or FunApp function name
   enum class Lib { StanLib, Internal, UserDefined } fn_lib = Lib::StanLib;
@@ -198,6 +206,11 @@ struct SizedType {
   std::vector<Expr> dims;  // outer-to-inner for SArray chains
   std::string elem_base;   // for SArray: the innermost element base
   std::string raw;         // Unsupported diagnostics
+  // For base == "STuple": the component types in declaration order. Only
+  // eigendecompose_sym's (SMatrix, SVector) shape is consumed downstream;
+  // anything else must fail loudly rather than lower to a guess. Kept last
+  // so aggregate initializations of the four legacy fields still compile.
+  std::vector<SizedType> tuple;
 };
 
 struct Stmt {

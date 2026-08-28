@@ -79,6 +79,7 @@ namespace stanli {
   X(OP_ISLAND)                      \
   X(OP_EIGENVALUES_SYM)             \
   X(OP_EIGENVECTORS_SYM)            \
+  X(OP_EIGENDECOMPOSE_SYM)          \
   X(OP_LOG_SUM_EXP)                 \
   X(OP_LOG_SUM_EXP_ROWS)            \
   X(OP_SUM_ROWS)                    \
