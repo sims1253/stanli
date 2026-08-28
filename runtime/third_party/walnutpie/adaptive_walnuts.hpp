@@ -19,8 +19,18 @@
 namespace walnutpie::detail {
 
 /**
- * @brief A mass matrix estimator based on exponentially discounted draws
- * and scores (gradients of log densities).
+ * @brief A mass matrix estimator based on discounted (or chopped)
+ * draws and scores (gradients of log densities).
+ *
+ * The base rule is the Fisher-divergence-optimal diagonal of
+ * Seyboldt, Carlson & Carpenter (arXiv 2603.18845, Theorem 2.2):
+ * ```
+ * inv_mass = sqrt(Var_draw / Var_score).
+ * ```
+ * The optional upgrades (all off by default, each individually
+ * evidenced in the walnutpie adaptation record) are window chopping,
+ * score Winsorization, a variance floor, kappa shrinkage toward the
+ * re-seed variances, and additive smoothing; see `WarmupConfig`.
  */
 class MassEstimator {
  public:
@@ -36,10 +46,10 @@ class MassEstimator {
    * discount_factor = 1 - 1 / (iter_offset + iter)
    * ```
    * where `iter_offset` is the offset specified in the configuration and `iter`
-   * is the iteration number for the observation.
-   *
-   * The initial estimate is additively smoothed by multiplying by one
-   * minus the additive smoothing and adding the additive smoothing.
+   * is the iteration number for the observation. With a positive
+   * `mass_window`, the estimators are instead re-seeded at their current
+   * estimate every window, so the discounting only ever applies within a
+   * window.
    *
    * The final estimate for the inverse mass matrix is given by the
    * geometric mean of the variance of the scores (the inverse
@@ -52,7 +62,9 @@ class MassEstimator {
    * size.
    */
   MassEstimator(const WarmupConfig& warmup_cfg, const InitChainConfig& init_cfg)
-      : warmup_cfg_(warmup_cfg) {
+      : warmup_cfg_(warmup_cfg),
+        score_seed_var_(init_cfg.mass()),
+        draw_seed_var_(init_cfg.mass().array().inverse().matrix()) {
     Eigen::VectorXd zero = Eigen::VectorXd::Zero(init_cfg.position().size());
     score_var_estimator_ =
         OnlineMoments(warmup_cfg.mass_init_count(), zero, init_cfg.mass());
@@ -76,7 +88,49 @@ class MassEstimator {
     double discount_factor = 1.0 - 1.0 / (warmup_cfg_.mass_init_count() +
                                           static_cast<double>(iteration));
     draw_var_estimator_.discount_observe(discount_factor, theta);
-    score_var_estimator_.discount_observe(discount_factor, grad);
+    if (warmup_cfg_.mass_score_clip_k() > 0) {
+      // Winsorize the score at the running mean plus or minus k
+      // running standard deviations (computed from already-clipped
+      // observations, hence bounded influence): rare giant scores
+      // must not dominate Var_score.
+      const double k = warmup_cfg_.mass_score_clip_k();
+      const Eigen::VectorXd sd = score_var_estimator_.variance().cwiseSqrt();
+      Eigen::VectorXd clipped = grad;
+      clipped = clipped.cwiseMin(score_var_estimator_.mean() + k * sd)
+                    .cwiseMax(score_var_estimator_.mean() - k * sd);
+      score_var_estimator_.discount_observe(discount_factor, clipped);
+    } else {
+      score_var_estimator_.discount_observe(discount_factor, grad);
+    }
+    // Window chopping (Fisher-HMC discipline): at each window
+    // boundary, re-seed both estimators at their CURRENT estimate
+    // with weight mass_init_count, rather than carrying discounted
+    // history forever. Stale early draws are bias, not signal. The
+    // final window is never chopped: the estimate is unchanged by a
+    // re-seed, but the shrunk effective weight would be.
+    const std::size_t window = warmup_cfg_.mass_window();
+    if (window > 0 && iteration > 0 && (iteration + 1) % window == 0 &&
+        iteration + 1 < warmup_cfg_.max_iter()) {
+      restart_windows();
+    }
+  }
+
+  /**
+   * @brief Re-seed both moment estimators at their current estimate.
+   *
+   * The variances are preserved; only the accumulated weight resets
+   * to `mass_init_count` and the shrinkage targets move to the
+   * current variances.
+   */
+  void restart_windows() {
+    draw_seed_var_ = draw_var_estimator_.variance();
+    score_seed_var_ = score_var_estimator_.variance();
+    draw_var_estimator_ = OnlineMoments(warmup_cfg_.mass_init_count(),
+                                        draw_var_estimator_.mean(),
+                                        draw_seed_var_);
+    score_var_estimator_ = OnlineMoments(warmup_cfg_.mass_init_count(),
+                                         score_var_estimator_.mean(),
+                                         score_seed_var_);
   }
 
   /**
@@ -87,10 +141,42 @@ class MassEstimator {
    * @return The inverse mass matrix estimate.
    */
   Eigen::VectorXd inv_mass_estimate() const {
-    return (draw_var_estimator_.variance().array() /
-            score_var_estimator_.variance().array())
-        .sqrt()
-        .matrix();
+    Eigen::VectorXd draw_var = draw_var_estimator_.variance();
+    Eigen::VectorXd score_var = score_var_estimator_.variance();
+    // Shrinkage toward the re-seed variances with the estimator's own
+    // effective weight -- the diagonal analogue of Stan's regularized
+    // window variance (var_adaptation.hpp: var <- (n/(n+5)) var + ...).
+    const double kappa = warmup_cfg_.mass_shrink_kappa();
+    if (kappa > 0) {
+      const double n_draw = draw_var_estimator_.weight();
+      const double n_score = score_var_estimator_.weight();
+      const double w_draw = n_draw / (n_draw + kappa);
+      const double w_score = n_score / (n_score + kappa);
+      draw_var = (w_draw * draw_var.array() +
+                  (1 - w_draw) * draw_seed_var_.array())
+                     .matrix();
+      score_var = (w_score * score_var.array() +
+                   (1 - w_score) * score_seed_var_.array())
+                      .matrix();
+    }
+    // Floor both variances: the ratio must not collapse through a
+    // degenerate (near-zero) numerator or denominator.
+    const double floor_v = warmup_cfg_.mass_var_floor();
+    if (floor_v > 0) {
+      draw_var = draw_var.cwiseMax(
+          Eigen::VectorXd::Constant(draw_var.size(), floor_v));
+      score_var = score_var.cwiseMax(
+          Eigen::VectorXd::Constant(score_var.size(), floor_v));
+    }
+    // Additive smoothing, as documented for the (previously
+    // unconsumed) mass_additive_smoothing configuration: var <-
+    // (1 - s) var + s.
+    const double smooth = warmup_cfg_.mass_additive_smoothing();
+    if (smooth > 0) {
+      draw_var = ((1 - smooth) * draw_var.array() + smooth).matrix();
+      score_var = ((1 - smooth) * score_var.array() + smooth).matrix();
+    }
+    return (draw_var.array() / score_var.array()).sqrt().matrix();
   }
 
  private:
@@ -102,6 +188,12 @@ class MassEstimator {
 
   /** The online inverse variance estimator for scores. */
   OnlineMoments score_var_estimator_;
+
+  /** Shrinkage target for the score variance (last re-seed value). */
+  Eigen::VectorXd score_seed_var_;
+
+  /** Shrinkage target for the draw variance (last re-seed value). */
+  Eigen::VectorXd draw_seed_var_;
 };
 
 /**
@@ -217,7 +309,8 @@ class AdaptiveWalnuts {
               warmup_cfg.step_learning_rate(), warmup_cfg.step_gradient_decay(),
               warmup_cfg.step_sq_gradient_decay(),
               warmup_cfg.step_stabilization(),
-              warmup_cfg.step_learn_rate_decay()),
+              warmup_cfg.step_learn_rate_decay(),
+              warmup_cfg.step_batch_stride()),
         mass_estimator_(warmup_cfg, init_chain_cfg),
         min_micro_estimator_(warmup_cfg.max_macro_steps_target(),
                              sampling_cfg.min_micro_steps()) {}

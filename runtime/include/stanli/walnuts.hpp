@@ -33,6 +33,37 @@ struct WalnutsConfig {
   // gradient required, or an explicit point.
   double init_radius = 2.0;
   const double* init = nullptr;
+
+  // ---- F-11.2 adaptation knobs (all default to stock behavior) ----
+  // Each maps 1:1 onto a vendored-walnutpie WarmupConfig field; the
+  // defaults below are exactly the vendored defaults, so a config
+  // that touches none of them drives the sampler bit-identically to
+  // the pre-F-11.2 build. See runtime/third_party/walnutpie/
+  // adaptive_walnuts.hpp for the semantics and evidence citations.
+  // Mass estimator: window chopping (0 = discounted forever), score
+  // Winsorization multiplier (0 = off), variance floor (0 = off),
+  // shrinkage toward the re-seed variances (0 = off), and the wired
+  // additive smoothing (0 = off; upstream's 1e-5 default was dead
+  // config, never consumed).
+  int mass_window = 0;
+  double mass_score_clip_k = 0.0;
+  double mass_var_floor = 0.0;
+  double mass_shrink_kappa = 0.0;
+  double mass_additive_smoothing = 0.0;
+  // Step-size Adam: mean-batch the acceptance statistic over this many
+  // observations per update (1 = every observation, the original
+  // behavior; W-1: the single biggest adaptation fix in the walnutpie
+  // lane, 17 -> 9 rhat-bad on the 21-model core set).
+  int step_batch_stride = 1;
+  // Step-size Adam learning-rate decay exponent (stock 0.5; higher
+  // values freeze the step harder against late warmup noise -- the
+  // research_sota two-phase recommendation, exposed as one knob).
+  double step_learn_rate_decay = 0.5;
+  // Step-size accept-rate target (stock 0.8). With mean-batching the
+  // adapter actually reaches this target, so it becomes a live knob
+  // for the frozen step's scale (research_sota: the target statistic
+  // itself is a design choice).
+  double step_accept_rate_target = 0.8;
 };
 
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.

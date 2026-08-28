@@ -162,6 +162,24 @@ inline void validate_finite(T x, const std::string& var) {
 }
 
 /**
+ * @brief Throw an exception if the value is negative or not finite.
+ *
+ * Zero is allowed: the validated knobs use it as their off value.
+ *
+ * @tparam T The type of value.
+ * @param[in] x The value.
+ * @param[in] var The name of the value.
+ * @throw std::invalid_argument If the value is negative or not finite.
+ */
+template <std::floating_point T>
+inline void validate_nonnegative(T x, const std::string& var) {
+  if (std::isfinite(x) && x >= 0) {
+    return;
+  }
+  throw std::invalid_argument(var + " must be finite and nonnegative");
+}
+
+/**
  * @brief Throw an exception if the container's elements are not
  * finite.
  *
