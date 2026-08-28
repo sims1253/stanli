@@ -37,11 +37,15 @@
 #include <stanli/walnuts.hpp>
 
 // fortk F-22 (ii): the lean NUTS sampling loop (default-off --lean).
+// fortk F-23: the lean WARMUP drives the vendored stan adaptation objects
+// (stepsize_adaptation dual averaging + var_adaptation windowed Welford)
+// at stock's exact decision points, with the lean traversal underneath.
 #include <stanli/direct_nuts.hpp>
 #include <stanli/model_adapter.hpp>
 #include <stan/callbacks/logger.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <stan/mcmc/sample.hpp>
+#include <stan/mcmc/stepsize_var_adapter.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -2949,6 +2953,8 @@ struct LeanNuts {
   // constructs or frees anything.
   std::vector<double> arena_;
   double *W, *z_fwd, *z_bck, *z_sample, *z_propose;  // point blocks
+  double* z_init;  // F-23: init_stepsize probe save/restore block
+  double z_init_V = 0;
   double *d_zpf;                                      // per-depth points
   double *rho, *rho_f, *rho_b, *rho_ext;
   double *p_ff, *ps_ff, *p_fb, *ps_fb, *p_bf, *ps_bf, *p_bb, *ps_bb;
@@ -2972,6 +2978,10 @@ struct LeanNuts {
     const int64_t oW = take(nb), ofwd = take(nb), obck = take(nb),
                   osample = take(nb), oprop = take(nb),
                   ozpf = take(nb * slots);
+    // F-23: z_init block for the init_stepsize probes (base_hmc's
+    // `ps_point z_init(this->z_)` — q, p, g, V; the metric is NOT part of
+    // the saved slice, exactly as the stock ps_point-level copy slices).
+    const int64_t ozinit = take(nb);
     const int64_t orho = take(n), orhof = take(n), orhob = take(n),
                   orext = take(n);
     const int64_t off_ff = take(n), ops_ff = take(n), off_fb = take(n),
@@ -2985,6 +2995,7 @@ struct LeanNuts {
     double* a = arena_.data();
     W = a + oW; z_fwd = a + ofwd; z_bck = a + obck; z_sample = a + osample;
     z_propose = a + oprop; d_zpf = a + ozpf;
+    z_init = a + ozinit;
     rho = a + orho; rho_f = a + orhof; rho_b = a + orhob;
     rho_ext = a + orext;
     p_ff = a + off_ff; ps_ff = a + ops_ff; p_fb = a + off_fb;
@@ -3024,25 +3035,35 @@ struct LeanNuts {
     }
   }
 
-  // T + V at the working point.
+  // T + V at the working point. F-23 (bitwise warmup): the reductions go
+  // through Eigen's inner product over Map views — stock's T is
+  // `0.5 * z.p.dot(z.inv_e_metric_.cwiseProduct(z.p))` over VectorXd, and
+  // Eigen 5.0.1's inner_product_impl accumulates 4-way packet lanes +
+  // predux + a scalar tail, which no sequential hand loop reproduces.
+  // Alignment selects load MODES only, never the summation order, so the
+  // Map path is lane-identical to stock's. (The F-22 hand loops matched
+  // every draw comparison because the ulp differences they left in
+  // sum_metro_prob only surface in accept_stat__ — printed at 6
+  // significant digits — and never flipped a draw branch; dual averaging
+  // consumes accept_stat EVERY warmup iteration, so the warmup needs the
+  // exact reduction.)
   inline double H_working() {
-    const double* p = pt_p(W);
-    double t = 0;
-    for (int64_t i = 0; i < n; ++i) t += p[i] * (inv_m[i] * p[i]);
-    return 0.5 * t + W_V;
+    Eigen::Map<const Eigen::VectorXd> p(pt_p(W), n);
+    return 0.5 * p.dot(Eigen::Map<const Eigen::VectorXd>(inv_m, n)
+                           .cwiseProduct(p)) +
+           W_V;
   }
 
-  inline double dot(const double* a, const double* b) {
-    double t = 0;
-    for (int64_t i = 0; i < n; ++i) t += a[i] * b[i];
-    return t;
+  inline double dot_map(const double* a, const double* b) {
+    return Eigen::Map<const Eigen::VectorXd>(a, n)
+        .dot(Eigen::Map<const Eigen::VectorXd>(b, n));
   }
 
   // compute_criterion(p_sharp_minus, p_sharp_plus, rho): stock checks the
-  // plus end first with short-circuit — mirrored.
+  // plus end first with short-circuit — mirrored, including the dot path.
   inline bool crit(const double* ps_minus, const double* ps_plus,
                    const double* r) {
-    return dot(ps_plus, r) > 0 && dot(ps_minus, r) > 0;
+    return dot_map(ps_plus, r) > 0 && dot_map(ps_minus, r) > 0;
   }
 
   inline double lse(double a, double b) {
@@ -3225,10 +3246,11 @@ struct LeanNuts {
     // the energy report). The next transition carries the triple.
     copy_pt(W, W_V, z_sample, sample_V);
     {
-      const double* ps = pt_p(z_sample);
-      double t = 0;
-      for (int64_t i = 0; i < n; ++i) t += ps[i] * (inv_m[i] * ps[i]);
-      o.energy = 0.5 * t + sample_V;
+      // energy = H(z_sample) — same Map reduction as H_working.
+      Eigen::Map<const Eigen::VectorXd> ps(pt_p(z_sample), n);
+      o.energy = 0.5 * ps.dot(Eigen::Map<const Eigen::VectorXd>(inv_m, n)
+                                  .cwiseProduct(ps)) +
+                 sample_V;
     }
     o.lp = -sample_V;
     o.accept = sum_metro / (double)n_leapfrog;
@@ -3243,6 +3265,83 @@ struct LeanNuts {
     std::memcpy(pt_g(W), g_in, sizeof(double) * (size_t)n);
     W_V = V_in;
   }
+
+  // ---------------------------------------------------------------------
+  // F-23 (lean warmup). Mirrors of the three stock entry points the warmup
+  // half of run_nuts uses, statement for statement over the arena:
+  //
+  //   seed_partial      = base_hmc::seed + the diag_e_point ctor state
+  //                       (V = 0, metric ONES set by the caller's storage);
+  //                       g/p zeroed where stock leaves uninitialized
+  //                       memory that is overwritten before any read.
+  //   sample_p_lean     = diag_e_metric::sample_p (same variate_generator
+  //                       construction per stock call, same element order).
+  //   init_stepsize     = base_hmc::init_stepsize: probe loop, per probe
+  //                       sample_p + hamiltonian init (1 exec grad) + one
+  //                       evolve (1 exec grad) with the CURRENT nom_eps,
+  //                       direction test delta_H > log(0.8), doubling/
+  //                       halving, guards, and the ps_point-slice restore
+  //                       of z_ = z_init (q,p,g,V; metric stays updated).
+  // ---------------------------------------------------------------------
+  void seed_partial(const double* q_in) {
+    std::memcpy(pt_q(W), q_in, sizeof(double) * (size_t)n);
+    for (int64_t i = 0; i < n; ++i) pt_p(W)[i] = 0.0;
+    for (int64_t i = 0; i < n; ++i) pt_g(W)[i] = 0.0;
+    W_V = 0;  // ps_point's V{0} after construction
+  }
+
+  inline void sample_p_lean() {
+    double* p = pt_p(W);
+    for (int64_t i = 0; i < n; ++i) p[i] = norm() / std::sqrt(inv_m[i]);
+  }
+
+  void init_stepsize(double& nom_eps) {
+    copy_pt(z_init, z_init_V, W, W_V);  // ps_point z_init(this->z_);
+
+    if (n == 0) {
+      nom_eps = std::numeric_limits<double>::quiet_NaN();
+      return;
+    }
+    if (nom_eps == 0 || nom_eps > 1e7 || std::isnan(nom_eps)) return;
+
+    sample_p_lean();
+    eval_pot();  // hamiltonian_.init — 1 executor gradient
+    double H0 = H_working();
+    leapfrog(nom_eps);  // integrator_.evolve — 1 executor gradient
+    double h = H_working();
+    if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
+    double delta_H = H0 - h;
+    int direction = delta_H > std::log(0.8) ? 1 : -1;
+
+    while (true) {
+      copy_pt(W, W_V, z_init, z_init_V);  // z_.ps_point::operator=(z_init)
+      sample_p_lean();
+      eval_pot();
+      H0 = H_working();
+      leapfrog(nom_eps);
+      h = H_working();
+      if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
+      delta_H = H0 - h;
+
+      if ((direction == 1) && !(delta_H > std::log(0.8)))
+        break;
+      else if ((direction == -1) && !(delta_H < std::log(0.8)))
+        break;
+      else
+        nom_eps = direction == 1 ? 2.0 * nom_eps : 0.5 * nom_eps;
+
+      if (nom_eps > 1e7)
+        throw std::runtime_error(
+            "Posterior is improper. "
+            "Please check your model.");
+      if (nom_eps == 0)
+        throw std::runtime_error(
+            "No acceptably small step size could "
+            "be found. Perhaps the posterior is "
+            "not continuous?");
+    }
+    copy_pt(W, W_V, z_init, z_init_V);
+  }
 };
 
 struct LeanResult {
@@ -3251,7 +3350,24 @@ struct LeanResult {
   double warmup_s = 0, lean_s = 0, eps_frozen = 0;
   int64_t n_divergent = 0;
   double sum_accept = 0, sum_depth = 0, sum_leapfrog = 0;
+  // F-23: the frozen adapted state + warmup-phase counters (phase split).
+  std::vector<double> inv_metric_frozen;
+  int64_t n_divergent_warmup = 0;
+  double sum_accept_warmup = 0, sum_depth_warmup = 0, sum_leapfrog_warmup = 0;
+  int n_windows = 0;
 };
+
+// F-23: 64-bit FNV-1a over raw doubles — the adapted-state echo and the
+// divergence-localization trace both need byte-level fingerprints.
+inline uint64_t fnv_bytes(const void* p, size_t nbytes) {
+  const unsigned char* b = static_cast<const unsigned char*>(p);
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < nbytes; ++i) {
+    h ^= b[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
 
 // The full lean arm: stock warmup (byte-identical to run_nuts's) + lean
 // sampling. Same draw/stats contract as stanli::run_nuts.
@@ -3280,8 +3396,31 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
   stan::mcmc::sample s(q, 0, 0);
   const int thin = cfg.thin > 0 ? cfg.thin : 1;
   std::vector<double> sp;
+  // F-23: per-iteration warmup trace (eps/accept/nlf/depth/div + q and
+  // metric fingerprints) so a failed bit-compare against the lean warmup
+  // localizes the FIRST diverging iteration. Same fields as the lean side.
+  const bool trace = std::getenv("STANLI_DEBUG_LEAN_TRACE") != nullptr;
   for (int i = 0; i < cfg.warmup; ++i) {
     s = sampler.transition(s, logger);
+    if (trace) {
+      sp.clear();
+      sampler.get_sampler_params(sp);
+      const auto& sz = sampler.z();
+      std::fprintf(stderr,
+                   "WARMTRACE stock i=%d eps_used=%.17g eps_nom=%.17g "
+                   "acc=%.17g nlf=%d depth=%d div=%d qhash=%016llx "
+                   "mhash=%016llx\n",
+                   i, sp.size() > 0 ? sp[0] : 0.0,
+                   sampler.get_nominal_stepsize(), s.accept_stat(),
+                   sp.size() > 2 ? (int)sp[2] : -1,
+                   sp.size() > 1 ? (int)sp[1] : -1,
+                   sp.size() > 3 ? (int)sp[3] : -1,
+                   (unsigned long long)fnv_bytes(
+                       sz.q.data(), sizeof(double) * (size_t)n),
+                   (unsigned long long)fnv_bytes(
+                       sz.inv_e_metric_.data(),
+                       sizeof(double) * (size_t)n));
+    }
     if (cfg.save_warmup && (i % thin == 0)) {
       s.cont_params(q);
       res.draws.emplace_back(q.data(), q.data() + n);
@@ -3303,6 +3442,7 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
   const auto& z = sampler.z();
   std::vector<double> inv_m(z.inv_e_metric_.data(),
                             z.inv_e_metric_.data() + n);
+  res.inv_metric_frozen = inv_m;
   // The stock sampler's g is negated executor gradient; the lean loop
   // stores the RAW gradient (kicks add), so negate on handoff.
   std::vector<double> g_raw((size_t)n);
@@ -3330,6 +3470,129 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
   return res;
 }
 
+// F-23: the lean arm from ITERATION 0. The lean traversal (LeanNuts) runs
+// the whole run; the adaptation is the VENDORED stan objects
+// (stan::mcmc::stepsize_adaptation + var_adaptation) wired at stock's exact
+// decision points — the adapt_diag_e_nuts::transition adaptation half and
+// the run_nuts prologue — so dual averaging, the window schedule (75/25/50,
+// doubling, n/(n+5) regularization) and the Welford estimator are the same
+// code arm C executes, fed the same doubles in the same order (the F-22
+// finding: the lean loop's per-element arithmetic is bitwise stock's).
+LeanResult run_lean_nuts_full(stanli::Executor& ex,
+                              const stanli::NutsConfig& cfg) {
+  using rng_t = stan::rng_t;
+  LeanResult res;
+  stan::callbacks::logger logger;
+  const int64_t n = ex.n_params();
+  rng_t rng = stan::services::util::create_rng(cfg.seed, cfg.chain_id);
+
+  const double tw0 = now_s();
+  Eigen::VectorXd q(n);
+  lean_initialize_point(ex, rng, cfg.init_radius, cfg.init, q.data());
+
+  // The adapted state. inv_m lives in Eigen storage because
+  // var_adaptation::learn_variance is typed on Eigen::VectorXd; it writes
+  // the metric IN PLACE (welford's sample_variance assigns into a
+  // same-size vector, never resizes), so the LeanNuts inv_m pointer into
+  // data() stays valid for the whole run. diag_e_point's ctor starts the
+  // metric at ONES.
+  Eigen::VectorXd inv_m = Eigen::VectorXd::Ones(n);
+  Eigen::VectorXd q_welford(n);  // z_.q analog handed to the estimator
+
+  stan::mcmc::stepsize_adaptation sa;
+  stan::mcmc::var_adaptation va((int)n);
+
+  // base_hmc ctor: nom_epsilon_(0.1); max depth via LeanNuts ctor.
+  LeanNuts lean(ex, rng, n, inv_m.data(), 0.1, cfg.max_depth);
+  double nom_eps = 0.1;
+  lean.seed_partial(q.data());
+
+  // run_nuts prologue mirror: seed, init_stepsize, jitter (no-op at 0),
+  // mu = log(10 * eps), delta, window params, engage.
+  lean.init_stepsize(nom_eps);
+  sa.set_mu(std::log(10.0 * nom_eps));
+  sa.set_delta(cfg.delta);
+  va.set_window_params(cfg.warmup, 75, 50, 25, logger);
+
+  // Stock's first transition runs hamiltonian init (carry_valid_ false):
+  // one gradient evaluation at the seed point. Every later transition
+  // reuses the endpoint triple (the C.1 threading LeanNuts maintains).
+  lean.eval_pot();
+
+  const int thin = cfg.thin > 0 ? cfg.thin : 1;
+  LeanNuts::TransitionOut o;
+  const bool trace = std::getenv("STANLI_DEBUG_LEAN_TRACE") != nullptr;
+  for (int i = 0; i < cfg.warmup; ++i) {
+    lean.eps = nom_eps;  // sample_stepsize (jitter 0): epsilon_ = nom_epsilon_
+    const double eps_used = nom_eps;
+    lean.transition(o);
+    res.sum_accept_warmup += o.accept;
+    res.sum_depth_warmup += o.depth;
+    res.sum_leapfrog_warmup += o.n_leapfrog;
+    if (o.divergent) ++res.n_divergent_warmup;
+
+    // adapt_diag_e_nuts::transition's adaptation half, same order:
+    // learn_stepsize (writes nom_eps for the NEXT transition), then
+    // learn_variance, and on a window boundary re-probe the stepsize and
+    // restart dual averaging around log(10 * found).
+    sa.learn_stepsize(nom_eps, o.accept);
+    std::memcpy(q_welford.data(), lean.pt_q(lean.W),
+                sizeof(double) * (size_t)n);
+    const bool update = va.learn_variance(inv_m, q_welford);
+    if (update) {
+      ++res.n_windows;
+      lean.init_stepsize(nom_eps);
+      sa.set_mu(std::log(10.0 * nom_eps));
+      sa.restart();
+    }
+
+    if (trace) {
+      std::fprintf(stderr,
+                   "WARMTRACE lean i=%d eps_used=%.17g eps_nom=%.17g "
+                   "acc=%.17g nlf=%d depth=%d div=%d qhash=%016llx "
+                   "mhash=%016llx\n",
+                   i, eps_used, nom_eps, o.accept, o.n_leapfrog, o.depth,
+                   (int)o.divergent,
+                   (unsigned long long)fnv_bytes(
+                       lean.pt_q(lean.W), sizeof(double) * (size_t)n),
+                   (unsigned long long)fnv_bytes(
+                       inv_m.data(), sizeof(double) * (size_t)n));
+    }
+
+    if (cfg.save_warmup && (i % thin == 0)) {
+      res.draws.emplace_back(lean.pt_q(lean.W), lean.pt_q(lean.W) + n);
+      // get_sampler_params order: stepsize__(=epsilon_ USED), depth, nlf,
+      // div, energy.
+      res.stats.rows.push_back({o.lp, o.accept, eps_used, (double)o.depth,
+                                (double)o.n_leapfrog,
+                                o.divergent ? 1.0 : 0.0, o.energy});
+    }
+  }
+  // disengage_adaptation: complete_adaptation sets nom_eps = exp(x_bar).
+  sa.complete_adaptation(nom_eps);
+  res.warmup_s = now_s() - tw0;
+  res.eps_frozen = nom_eps;
+  res.inv_metric_frozen.assign(inv_m.data(), inv_m.data() + n);
+
+  const double tl0 = now_s();
+  for (int i = 0; i < cfg.samples; ++i) {
+    lean.eps = nom_eps;
+    lean.transition(o);
+    res.sum_accept += o.accept;
+    res.sum_depth += o.depth;
+    res.sum_leapfrog += o.n_leapfrog;
+    if (o.divergent) ++res.n_divergent;
+    if (i % thin == 0) {
+      res.draws.emplace_back(lean.pt_q(lean.W), lean.pt_q(lean.W) + n);
+      res.stats.rows.push_back({o.lp, o.accept, nom_eps, (double)o.depth,
+                                (double)o.n_leapfrog,
+                                o.divergent ? 1.0 : 0.0, o.energy});
+    }
+  }
+  res.lean_s = now_s() - tl0;
+  return res;
+}
+
 }  // namespace fortk_f22
 
 // F-20 instrument, in-branch: uniquely-named noinline wrappers so
@@ -3343,8 +3606,11 @@ cg_sample_run(stanli::Executor& ex, const stanli::NutsConfig& cfg,
 }
 
 __attribute__((noinline)) static fortk_f22::LeanResult cg_lean_run(
-    stanli::Executor& ex, const stanli::NutsConfig& cfg) {
-  return fortk_f22::run_lean_nuts(ex, cfg);
+    stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup) {
+  // F-23: --lean defaults to lean-from-iteration-0; --lean-stock-warmup
+  // selects the F-22 two-phase fallback (stock warmup, frozen handoff).
+  if (stock_warmup) return fortk_f22::run_lean_nuts(ex, cfg);
+  return fortk_f22::run_lean_nuts_full(ex, cfg);
 }
 
 
@@ -3376,7 +3642,7 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
-                 "[--lean] [--sample-arm 0|1] "
+                 "[--lean [--lean-stock-warmup]] [--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -3402,7 +3668,11 @@ int main(int argc, char** argv) {
   int fits_chains = 4;
   std::string sample_sampler = "nuts";
   // F-22 (ii): --lean (default off) + --sample-arm (default both).
+  // F-23: --lean now runs LEAN FROM ITERATION 0 (warmup included, the
+  // vendored stan adaptation objects over the lean traversal);
+  // --lean-stock-warmup selects the F-22 two-phase mode as the fallback.
   bool sample_lean = false;
+  bool sample_lean_stock_warmup = false;
   int sample_arm = -1;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
@@ -3453,12 +3723,16 @@ int main(int argc, char** argv) {
     else if (a == "--fits" && i + 1 < argc) sample_fits = std::stoi(argv[++i]);
     else if (a == "--chains" && i + 1 < argc) fits_chains = std::stoi(argv[++i]);
     // F-22 plumbing (pre-registered): --lean runs the sampling half of the
-    // nuts arm through the lean driver (stock warmup, then flat-array
-    // loop); --sample-arm restricts --sample to one executor (1 = fused
-    // only) so callgrind runs do not trace the other arm. Both default to
-    // off and neither changes any default-path byte.
+    // nuts arm through the lean driver; --sample-arm restricts --sample to
+    // one executor (1 = fused only) so callgrind runs do not trace the
+    // other arm. F-23: --lean = lean from iteration 0 (warmup included);
+    // --lean-stock-warmup = the F-22 two-phase mode (fallback). Both
+    // default off; neither changes any default-path byte.
     else if (a == "--lean") sample_lean = true;
-    else if (a == "--sample-arm" && i + 1 < argc) {
+    else if (a == "--lean-stock-warmup") {
+      sample_lean = true;
+      sample_lean_stock_warmup = true;
+    } else if (a == "--sample-arm" && i + 1 < argc) {
       sample_arm = std::stoi(argv[++i]);
       if (sample_arm != 0 && sample_arm != 1)
         reject("--sample-arm must be 0 or 1");
@@ -4358,7 +4632,7 @@ int main(int argc, char** argv) {
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
       if (sample_lean) {
-        lean_res = cg_lean_run(ex1, cfg);
+        lean_res = cg_lean_run(ex1, cfg, sample_lean_stock_warmup);
         d1 = lean_res.draws;
         st1 = lean_res.stats;
       } else {
@@ -4465,6 +4739,23 @@ int main(int argc, char** argv) {
                   lean_res.sum_accept / nd, lean_res.sum_depth / nd,
                   lean_res.sum_leapfrog / nd,
                   (long long)lean_res.n_divergent);
+      // F-23: the frozen adapted state (exact-double echo + fingerprint)
+      // and the warmup-phase counters — the phase-split evidence and the
+      // numeric fallback compare for gate (a).
+      const double wd = (double)cfg.warmup;
+      std::printf(
+          "LEAN_WARM mode=%s windows=%d eps_frozen=%.17g metric_fnv=%016llx "
+          "warm_div=%lld warm_leapfrog_mean=%.3f warm_depth_mean=%.3f "
+          "warm_accept_mean=%.4f\n",
+          sample_lean_stock_warmup ? "stock-warmup" : "full",
+          lean_res.n_windows, lean_res.eps_frozen,
+          (unsigned long long)fortk_f22::fnv_bytes(
+              lean_res.inv_metric_frozen.data(),
+              sizeof(double) * lean_res.inv_metric_frozen.size()),
+          (long long)lean_res.n_divergent_warmup,
+          wd > 0 ? lean_res.sum_leapfrog_warmup / wd : 0.0,
+          wd > 0 ? lean_res.sum_depth_warmup / wd : 0.0,
+          wd > 0 ? lean_res.sum_accept_warmup / wd : 0.0);
     }
     // F-8 plumbing: fused (ex1) draws CSV, constrained columns via the
     // model's views — same production path stanli_run uses (params in,
