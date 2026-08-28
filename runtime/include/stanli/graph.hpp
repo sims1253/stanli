@@ -198,6 +198,14 @@ class Executor {
   // param-slot declaration order. Returns the forward value.
   double gradient(double* grad_out);
   int64_t n_grad_evals() const { return n_grad_evals_; }
+  // fortk F-10 (W-20 endpoint-gradient reuse): the model adapter consults
+  // a 1-entry theta-keyed cache before calling gradient(); a hit skips
+  // gradient() entirely, so over a fixed run the DROP in n_grad_evals()
+  // is exactly the number of redundant evaluations the cache removed,
+  // and this counter cross-checks it. The cache returns the same doubles
+  // the skipped call would have produced, so nothing else changes.
+  int64_t n_endpoint_cache_hits() const { return n_endpoint_cache_hits_; }
+  void note_endpoint_cache_hit() { ++n_endpoint_cache_hits_; }
 
   // Opt-in per-opcode accounting (calls, forward/backward ns, elements).
   // Off by default and off the fast path when off; STANLI_PROFILE=1 makes
@@ -247,6 +255,7 @@ class Executor {
   bool profile_ = false;
   std::vector<ProfEntry> prof_;  // indexed by opcode; empty until enabled
   int64_t n_grad_evals_ = 0;
+  int64_t n_endpoint_cache_hits_ = 0;
   int64_t n_params_ = 0;
   // Every bound KernelCtx points here. A run copies the caller's lightweight
   // state into this stable cell, so contexts stay preassembled and only the

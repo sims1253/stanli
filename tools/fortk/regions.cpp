@@ -53,6 +53,7 @@
 #include <vector>
 
 #include <dlfcn.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -2855,6 +2856,20 @@ std::string run_stanc(const std::string& stan) {
 // Driver.
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
+  // fortk F-10 (iii), from the F-2b allocator finding: glibc's dynamic
+  // mmap-threshold adjustment pushes the ~100KB-1MB Eigen/kernel
+  // temporaries of the sampling loop onto mmap/munmap, paying page
+  // faults + zeroing on every call (measured +300 us/call on a bare-C
+  // bridgestan hier_2pl loop: 929 vs 621 us). Pin the thresholds before
+  // anything allocates: requests below 64 MiB come off the sbrk heap,
+  // which is then never trimmed below 128 MiB (glibc's default coupling
+  // of trim to 2x mmap threshold). Child processes (stanc, clang) exec
+  // fresh address spaces and keep glibc's own defaults.
+  mallopt(M_MMAP_THRESHOLD, 64 * 1024 * 1024);
+  mallopt(M_TRIM_THRESHOLD, 128 * 1024 * 1024);
+  std::printf("MALLOPT mmap_threshold=%d trim_threshold=%d\n",
+              64 * 1024 * 1024, 128 * 1024 * 1024);
+
   if (argc < 4) {
     std::fprintf(stderr,
                  "usage: fortk_t1r model.(stan|tmir.sexp) data.json outdir "
@@ -3806,16 +3821,34 @@ int main(int argc, char** argv) {
     if (!pf_init.empty()) cfg.init = pf_init.data();  // F-9 pf init
     stanli::SamplerStats st0, st1;
     std::vector<std::vector<double>> d0, d1;
+    // fortk F-10 gate (b): exact gradient-evaluation counters around each
+    // sampling run (the executor's own count, not an estimate) plus the
+    // W-20 endpoint-cache hit count, so the arithmetic "drop == redundant
+    // evals removed" is checkable from one line.
+    const int64_t g0_pre = ex0.n_grad_evals();
+    const int64_t h0_pre = ex0.n_endpoint_cache_hits();
     const double t_ex0_sample = [&] {
       const double t0s = now_s();
       d0 = stanli::run_nuts(ex0, cfg, &st0);
       return now_s() - t0s;
     }();
+    const int64_t g0 = ex0.n_grad_evals() - g0_pre;
+    const int64_t h0 = ex0.n_endpoint_cache_hits() - h0_pre;
+    const int64_t g1_pre = ex1.n_grad_evals();
+    const int64_t h1_pre = ex1.n_endpoint_cache_hits();
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
       d1 = stanli::run_nuts(ex1, cfg, &st1);
       return now_s() - t0s;
     }();
+    const int64_t g1 = ex1.n_grad_evals() - g1_pre;
+    const int64_t h1 = ex1.n_endpoint_cache_hits() - h1_pre;
+    const int64_t iters = (int64_t)cfg.warmup + (int64_t)cfg.samples;
+    std::printf("GRAD_COUNTER exec0=%lld hits0=%lld exec1=%lld hits1=%lld "
+                "iters=%lld gpi0=%.4f gpi1=%.4f\n",
+                (long long)g0, (long long)h0, (long long)g1,
+                (long long)h1, (long long)iters,
+                (double)g0 / (double)iters, (double)g1 / (double)iters);
     double maxd = -1;
     size_t ndiff = 0;
     if (d0.size() == d1.size() && !d0.empty()) {
