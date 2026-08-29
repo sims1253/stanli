@@ -673,6 +673,24 @@ class WarmupConfig {
   std::size_t step_batch_stride() const { return step_batch_stride_; }
 
   /**
+   * @brief Return the multiplier applied to the step size at freeze.
+   *
+   * One (the default) applies Adam's final step size as-is, the
+   * original behavior. A value K greater than one scales the step
+   * handed to the frozen sampler by K -- the joint (target, step-scale)
+   * re-tune lever: the acceptance target and the noise level of the
+   * step-size statistic are a coupled calibration, so repairing one
+   * (mean-batching the statistic) without re-tuning the other leaves
+   * the frozen step at a scale the target was never calibrated for.
+   * The multiplier applies POST-FREEZE only; during warmup the
+   * optimizer must keep seeing the trajectories it steers, or it
+   * absorbs any scale itself.
+   *
+   * @return The frozen-step multiplier (1 = off).
+   */
+  double step_freeze_multiplier() const { return step_freeze_multiplier_; }
+
+  /**
    * @brief Return the stride for publishing updates for convergence monitoring.
    *
    * @return The stride for publishing updates for convergence monitoring.
@@ -712,6 +730,9 @@ class WarmupConfig {
   double step_sq_gradient_decay_ = 0.9;
   double step_stabilization_ = 1e-4;
   double step_learn_rate_decay_ = 0.5;
+  // F-21: scale applied to Adam's final step when warmup freezes it
+  // (1.0 = off, the original as-is behavior). See the accessor above.
+  double step_freeze_multiplier_ = 1.0;
   std::size_t step_batch_stride_ = 1;
   std::size_t publish_stride_ = 5;
   std::size_t yield_period_ = 32;
@@ -956,12 +977,27 @@ class WarmupConfigBuilder {
   }
 
   /**
-   * @brief Set the stride between publishing statistics for convergence
+   * @brief Set the frozen-step multiplier (1 = off, the original
+   * as-is behavior).
+   *
+   * @param[in] v The multiplier on the step size at freeze.
+   * @return A reference to this builder for chaining.
+   * @throw std::invalid_argument If the multiplier is not finite and
+   * positive.
+   */
+  WarmupConfigBuilder& step_freeze_multiplier(double v) {
+    detail::validate_finite_positive(v, "step_freeze_multiplier");
+    cfg_.step_freeze_multiplier_ = v;
+    return *this;
+  }
+
+  /**
+   * @brief Set the stride for publishing statistics for convergence
    * monitoring.
    *
    * @param[in] v The stride for publishing statistics for convergence
    * monitoring.
-   * @return This builder for chaining.
+   * @return A reference to this builder for chaining.
    * @throw std::invalid_argument If the stride is not positive.
    */
   WarmupConfigBuilder& publish_stride(std::size_t v) {
@@ -1023,6 +1059,8 @@ inline std::ostream& operator<<(std::ostream& out, const WarmupConfig& cfg) {
       << "  step_sq_gradient_decay   = " << cfg.step_sq_gradient_decay() << "\n"
       << "  step_stabilization       = " << cfg.step_stabilization() << "\n"
       << "  step_learn_rate_decay    = " << cfg.step_learn_rate_decay() << "\n"
+      << "  step_freeze_multiplier   = " << cfg.step_freeze_multiplier()
+      << "\n"
       << "  publish_stride           = " << cfg.publish_stride() << "\n"
       << "  yield_period             = " << cfg.yield_period() << "\n";
   return out;

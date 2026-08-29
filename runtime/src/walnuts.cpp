@@ -200,6 +200,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
           .step_batch_stride((size_t)cfg.step_batch_stride)
           .step_learn_rate_decay(cfg.step_learn_rate_decay)
           .step_accept_rate_target(cfg.step_accept_rate_target)
+          .step_freeze_multiplier(cfg.step_freeze_multiplier)
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
