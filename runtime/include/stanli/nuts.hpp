@@ -25,6 +25,16 @@ struct NutsConfig {
   // thin=2 keeps samples/2 rows.
   int thin = 1;
   double delta = 0.8;  // target acceptance statistic
+  // fortk F-28 (F-11 Design 1): fixed Ledoit-Wolf-style shrinkage
+  // intensity for the diagonal metric. At each variance-window end the
+  // regularized sample variance v is replaced by
+  //   (1-L)*v + L*mean(v)*I
+  // -- a trace-preserving shrink toward a scaled identity that de-noises
+  // per-coordinate ratios only. 0.0 (the only default) keeps the metric
+  // arithmetic bit-identical to stock; 1.0 would collapse it to the
+  // scaled identity. Consumed by run_nuts and the tool's lean drivers
+  // via var_adaptation::set_lw_shrink.
+  double lw_shrink = 0.0;
   // stan::mcmc::base_nuts defaults this to 5; CmdStan sets 10 and so must
   // we, or trajectories cap at 31 leapfrogs instead of 1023 and any model
   // needing deep trees is silently under-explored.

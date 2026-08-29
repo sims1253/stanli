@@ -1,0 +1,53 @@
+diff --git a/src/stan/mcmc/var_adaptation.hpp b/src/stan/mcmc/var_adaptation.hpp
+index 840eb7723..678cebae2 100644
+--- a/src/stan/mcmc/var_adaptation.hpp
++++ b/src/stan/mcmc/var_adaptation.hpp
+@@ -14,6 +14,16 @@ class var_adaptation : public windowed_adaptation {
+   explicit var_adaptation(int n)
+       : windowed_adaptation("variance"), estimator_(n) {}
+ 
++  // fortk F-28 (F-11 Design 1): Ledoit-Wolf-style shrinkage intensity
++  // toward a trace-preserving scaled identity, applied after Stan's own
++  // regularization at each variance-window end. 0.0 -- the only default
++  // -- leaves learn_variance exactly as upstream wrote it: the guard in
++  // learn_variance is the whole behavior change, so lambda 0 is
++  // bit-identical by construction.
++  void set_lw_shrink(double lambda) {
++    lw_lambda_ = lambda < 0.0 ? 0.0 : (lambda > 1.0 ? 1.0 : lambda);
++  }
++
+   bool learn_variance(Eigen::VectorXd& var, const Eigen::VectorXd& q) {
+     if (adaptation_window())
+       estimator_.add_sample(q);
+@@ -27,6 +37,22 @@ class var_adaptation : public windowed_adaptation {
+       var = (n / (n + 5.0)) * var
+             + 1e-3 * (5.0 / (n + 5.0)) * Eigen::VectorXd::Ones(var.size());
+ 
++      // fortk F-28: shrink the regularized sample variance toward m*I
++      // with m = mean(var). This de-noises the per-coordinate RATIOS
++      // only, never the average scale: the trace is preserved exactly,
++      // since sum_i[(1-l)*var_i + l*m] = (1-l)*S + l*d*(S/d) = S. The
++      // step size is re-found after every window anyway (the sampler
++      // re-probes init_stepsize and re-anchors dual averaging on each
++      // update), so the acceptance equilibrium is undisturbed by
++      // construction. Motivation: the late windows of high-dimensional
++      // models estimate d variances from few draws per dimension, and
++      // the sample dispersion of those ratios is mostly noise.
++      if (lw_lambda_ > 0.0) {
++        const double m = var.mean();
++        var = (1.0 - lw_lambda_) * var
++              + (lw_lambda_ * m) * Eigen::VectorXd::Ones(var.size());
++      }
++
+       if (!var.allFinite())
+         throw std::runtime_error(
+             "Numerical overflow in metric adaptation. "
+@@ -47,6 +73,8 @@ class var_adaptation : public windowed_adaptation {
+ 
+  protected:
+   stan::math::welford_var_estimator estimator_;
++  // fortk F-28: fixed shrinkage intensity (see set_lw_shrink).
++  double lw_lambda_ = 0.0;
+ };
+ 
+ }  // namespace mcmc

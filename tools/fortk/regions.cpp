@@ -3650,6 +3650,7 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
   sampler.get_stepsize_adaptation().set_delta(cfg.delta);
   sampler.set_max_depth(cfg.max_depth);
   sampler.set_window_params(cfg.warmup, 75, 50, 25, logger);
+  sampler.get_var_adaptation().set_lw_shrink(cfg.lw_shrink);  // F-28
   sampler.engage_adaptation();
   stan::mcmc::sample s(q, 0, 0);
   const int thin = cfg.thin > 0 ? cfg.thin : 1;
@@ -3771,6 +3772,7 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
   sa.set_mu(std::log(10.0 * nom_eps));
   sa.set_delta(cfg.delta);
   va.set_window_params(cfg.warmup, 75, 50, 25, logger);
+  va.set_lw_shrink(cfg.lw_shrink);  // F-28 (0 = stock arithmetic)
 
   // Stock's first transition runs hamiltonian init (carry_valid_ false):
   // one gradient evaluation at the seed point. Every later transition
@@ -3899,7 +3901,7 @@ int main(int argc, char** argv) {
                  "[--sample W S [--seed N] [--chain-id C] "
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
-                 "[--delta D] [--max-depth N] "
+                 "[--delta D] [--max-depth N] [--lw-shrink L] "
                  "[--lean [--lean-stock-warmup]] [--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
@@ -3918,6 +3920,13 @@ int main(int argc, char** argv) {
   // own (0.8 / 10), i.e. without the flags the behavior is byte-identical.
   double sample_delta = 0.8;
   int sample_max_depth = 10;
+  // F-28 (pre-registered, F-11 Design 1): fixed Ledoit-Wolf-style
+  // shrinkage intensity for the nuts arm's diagonal metric -- at each
+  // variance-window end, (1-L)*var + L*mean(var)*I (trace-preserving).
+  // 0 is the only default: without the flag the metric arithmetic is
+  // bit-identical to stock. Nuts arm only (walnuts has its own mass
+  // estimator).
+  double sample_lw_shrink = 0.0;
   // F-14 (batch-throughput arm d): --fits N runs N independent fits
   // in-process after the ONE model+emit+dlopen above (fit i seeded
   // --seed + i). 0 = off, which is the only default: without the flag
@@ -3963,7 +3972,12 @@ int main(int argc, char** argv) {
     // nuts arm (delta + max_depth) and the walnuts arm (max_depth).
     else if (a == "--delta" && i + 1 < argc) sample_delta = std::stod(argv[++i]);
     else if (a == "--max-depth" && i + 1 < argc) sample_max_depth = std::stoi(argv[++i]);
-    else if (a == "--sampler" && i + 1 < argc) {
+    // F-28 plumbing (pre-registered): LW shrinkage intensity, [0,1].
+    else if (a == "--lw-shrink" && i + 1 < argc) {
+      sample_lw_shrink = std::stod(argv[++i]);
+      if (!(sample_lw_shrink >= 0.0 && sample_lw_shrink <= 1.0))
+        reject("--lw-shrink must be in [0,1]");
+    } else if (a == "--sampler" && i + 1 < argc) {
       sample_sampler = argv[++i];
       if (sample_sampler != "nuts" && sample_sampler != "walnuts")
         reject("unknown sampler " + sample_sampler);
@@ -4723,6 +4737,7 @@ int main(int argc, char** argv) {
       fcfg.warmup = sample_w;
       fcfg.samples = sample_s;
       fcfg.max_depth = 10;
+      fcfg.lw_shrink = sample_lw_shrink;  // F-28 (0 = stock)
       const double tf0 = now_s();
       auto res = stanli::run_nuts_chains(fexecs, fcfg, fnth);
       fit_walls[(size_t)i] = now_s() - tf0;
@@ -4867,8 +4882,9 @@ int main(int argc, char** argv) {
     // default path keeps its exact historical configuration.
     if (sample_max_depth != 10) cfg.max_depth = sample_max_depth;
     if (sample_delta != 0.8) cfg.delta = sample_delta;
-    std::printf("SAMPLE_ADAPT nuts delta=%g max_depth=%d\n", cfg.delta,
-                cfg.max_depth);
+    if (sample_lw_shrink != 0.0) cfg.lw_shrink = sample_lw_shrink;
+    std::printf("SAMPLE_ADAPT nuts delta=%g max_depth=%d lw_shrink=%g\n",
+                cfg.delta, cfg.max_depth, cfg.lw_shrink);
     if (!pf_init.empty()) cfg.init = pf_init.data();  // F-9 pf init
     stanli::SamplerStats st0, st1;
     std::vector<std::vector<double>> d0, d1;
@@ -5009,6 +5025,7 @@ int main(int argc, char** argv) {
       const double wd = (double)cfg.warmup;
       std::printf(
           "LEAN_WARM mode=%s windows=%d eps_frozen=%.17g metric_fnv=%016llx "
+          "lw_shrink=%g "
           "warm_div=%lld warm_leapfrog_mean=%.3f warm_depth_mean=%.3f "
           "warm_accept_mean=%.4f\n",
           sample_lean_stock_warmup ? "stock-warmup" : "full",
@@ -5016,6 +5033,7 @@ int main(int argc, char** argv) {
           (unsigned long long)fortk_f22::fnv_bytes(
               lean_res.inv_metric_frozen.data(),
               sizeof(double) * lean_res.inv_metric_frozen.size()),
+          cfg.lw_shrink,
           (long long)lean_res.n_divergent_warmup,
           wd > 0 ? lean_res.sum_leapfrog_warmup / wd : 0.0,
           wd > 0 ? lean_res.sum_depth_warmup / wd : 0.0,

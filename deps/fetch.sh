@@ -23,7 +23,9 @@ fetch stan https://github.com/stan-dev/stan.git "$STAN_SHA" src/stan
 
 # fortk F-10: carry the Phase-2a base_nuts scratch-hoist patch (apin
 # patches/stan-2a2-scratch-hoist-PLAN.md, adapted to c96d0411) on top of
-# the pinned stan SHA; fortk F-17 adds the endpoint-carry patch (C.1).
+# the pinned stan SHA; fortk F-17 adds the endpoint-carry patch (C.1);
+# fortk F-28 adds the LW variance-shrinkage setter (0004, default-off:
+# lambda 0 leaves learn_variance bit-identical to upstream).
 # git apply is atomic (all-or-nothing), and the reverse-check branch
 # makes re-running safe. deps/stan can be symlinked into several
 # worktrees (and the symlink makes repo-relative paths lie), so the

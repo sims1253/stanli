@@ -75,6 +75,9 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   sampler.get_stepsize_adaptation().set_delta(cfg.delta);
   sampler.set_max_depth(cfg.max_depth);
   sampler.set_window_params(cfg.warmup, 75, 50, 25, logger);
+  // fortk F-28: LW variance shrinkage (default 0 = stock, bit-identical;
+  // the vendored setter guards the whole behavior change).
+  sampler.get_var_adaptation().set_lw_shrink(cfg.lw_shrink);
   sampler.engage_adaptation();
 
   stan::mcmc::sample s(q, 0, 0);
