@@ -43,11 +43,13 @@
 #include <stanli/direct_nuts.hpp>
 #include <stanli/model_adapter.hpp>
 #include <stan/callbacks/logger.hpp>
+#include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <stan/mcmc/sample.hpp>
 #include <stan/mcmc/stepsize_var_adapter.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -57,10 +59,12 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <dlfcn.h>
@@ -3045,8 +3049,39 @@ double compile_so(const std::string& cc, const std::string& cfile,
   return pool.total;
 }
 
+// F-31 (ii)+(iii): names the compile path the run took, for the per-fit
+// decomposition ("embedded" = the OCaml object linked into this binary,
+// "subprocess" = the historical popen of deps/stanc3/stanc).
+std::string g_stanc_mode = "subprocess";
+
+#ifdef STANLI_EMBED_STANC
+extern "C" char* stanli_stanc_tmir(const char* stan_code);
+extern "C" void stanli_stanc_free(char* p);
+#endif
+
 std::string run_stanc(const std::string& stan) {
   const char* env = std::getenv("FORTK_STANC");
+#ifdef STANLI_EMBED_STANC
+  // F-31 (ii): the embedded compiler wins unless FORTK_STANC names an
+  // explicit binary (stanli_run's convention), killing the ~20 ms/fit
+  // subprocess the F-14 c-warm decomposition found. On an embedded
+  // failure fall through to the unchanged subprocess path so a compiler
+  // bug cannot take the tool down.
+  if (env == nullptr) {
+    const std::string src = slurp(stan.c_str());
+    char* res = stanli_stanc_tmir(src.c_str());
+    const std::string out(res ? res : "");
+    if (res) stanli_stanc_free(res);
+    if (out.compare(0, 2, "OK") == 0 && out.size() > 2) {
+      g_stanc_mode = "embedded";
+      return out.substr(2);
+    }
+    std::fprintf(stderr,
+                 "fortk_t1r: stanc_embed failed (%.120s), falling back to "
+                 "subprocess\n",
+                 out.c_str());
+  }
+#endif
   std::string stanc = env ? env : "deps/stanc3/stanc";
   std::string cmd = stanc + " --O1 --debug-optimized-mir '" + stan + "'";
   FILE* fp = ::popen(cmd.c_str(), "r");
@@ -3851,6 +3886,54 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
   return res;
 }
 
+// F-31 (i): the lean loop under the batch driver (--fits --lean). This is
+// the per-chain shape of stanli::run_nuts_chains — atomic cursor over
+// chains, one ChainableStack per worker thread (the STAN_THREADS rule
+// run_nuts_chains documents), chain c = cfg.chain_id + c so create_rng
+// gives chain c exactly the stream the stock fits arm gives it — with
+// fortk_f22's lean traversal as the sampler. RNG/init discipline is
+// identical to the stock path by construction: run_lean_nuts{,_full}
+// open with create_rng(cfg.seed, cfg.chain_id) + the initialize_point
+// replica run_nuts executes, so per-fit chains are stream-identical to
+// the stock arm's; only the loop arithmetic differs (the F-24
+// statistical class).
+std::vector<LeanResult> run_lean_chains(
+    const std::vector<stanli::Executor*>& execs, const stanli::NutsConfig& cfg,
+    int n_threads, bool stock_warmup, std::vector<std::string>& errors) {
+  const size_t n_chains = execs.size();
+  std::vector<LeanResult> out(n_chains);
+  errors.assign(n_chains, "");
+  const auto run_one = [&](size_t c) {
+    stanli::NutsConfig cc = cfg;
+    cc.chain_id = cfg.chain_id + (int)c;
+    try {
+      out[c] = stock_warmup ? run_lean_nuts(*execs[c], cc)
+                            : run_lean_nuts_full(*execs[c], cc);
+    } catch (const std::exception& e) {
+      errors[c] = e.what();
+    }
+  };
+  int threads = n_threads;
+  if (threads > (int)n_chains) threads = (int)n_chains;
+  if (!stanli::thread_safe_build()) threads = 1;
+  if (threads <= 1) {
+    for (size_t c = 0; c < n_chains; ++c) run_one(c);
+    return out;
+  }
+  std::atomic<size_t> next{0};
+  std::vector<std::thread> pool;
+  pool.reserve((size_t)threads);
+  for (int t = 0; t < threads; ++t)
+    pool.emplace_back([&] {
+      // run_nuts_chains's rule verbatim: a worker must construct its own
+      // ChainableStack before the first nested autodiff on that thread.
+      stan::math::ChainableStack ad_tape_for_this_thread;
+      for (size_t c = next++; c < n_chains; c = next++) run_one(c);
+    });
+  for (auto& th : pool) th.join();
+  return out;
+}
+
 }  // namespace fortk_f22
 
 // F-20 instrument, in-branch: uniquely-named noinline wrappers so
@@ -3898,7 +3981,7 @@ int main(int argc, char** argv) {
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
                  "[--sample W S [--seed N] [--chain-id C] "
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
-                 "[--census W S] [--fits N [--chains C]] "
+                 "[--census W S] [--fits N [--chains C] [--lean]] "
                  "[--delta D] [--max-depth N] "
                  "[--lean [--lean-stock-warmup]] [--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
@@ -4294,10 +4377,11 @@ int main(int argc, char** argv) {
 
   std::printf("FORTK name=%s nparams=%lld ops=%zu->%zu regions=%zu "
               "stanc_s=%.3f lower_s=%.3f carve_s=%.3f emit_s=%.3f "
-              "clang_s=%.3f dlopen_s=%.3f exec_s=%.3f cache miss/hit=%d/%d\n",
+              "clang_s=%.3f dlopen_s=%.3f exec_s=%.3f cache miss/hit=%d/%d "
+              "stanc_mode=%s\n",
               name.c_str(), (long long)np, g.ops.size(), ex1.graph().ops.size(),
               plans.size(), t_stanc, t_lower, t_carve, t_emit, t_clang,
-              t_dlopen, t_exec, misses, hits);
+              t_dlopen, t_exec, misses, hits, g_stanc_mode.c_str());
 
   // ---- F-4b (i): single-region direct path ----
   // When the carve is EXACTLY one region covering every op (nothing left
@@ -4707,6 +4791,14 @@ int main(int argc, char** argv) {
     // parallel. Draws stay in memory (the python binding's Fit shape);
     // no CSV, no unfused comparison, no statistical fallback — those are
     // the diagnostic path's costs, not a fit's.
+    //
+    // F-31 (i): --lean composes with --fits — the per-fit sampler is
+    // fortk_f22's lean traversal (lean from iteration 0; the optional
+    // --lean-stock-warmup is honored) instead of stanli's stock
+    // run_nuts_chains. Same per-fit RNG/init discipline (stream-identical
+    // chains); the draws are the F-24 statistical class, not bitwise the
+    // stock arm's — that equivalence is F-31 gate (a). Without --lean
+    // this arm is byte-for-byte the F-14/F-26 batch path.
     if (sample_w <= 0 || sample_s <= 0)
       reject("--fits needs --sample W S");
     if (fits_chains < 1) fits_chains = 1;
@@ -4714,6 +4806,13 @@ int main(int argc, char** argv) {
     std::vector<stanli::Executor*> fexecs{&ex1};
     for (auto& c : clones) fexecs.push_back(c.get());
     const int fnth = stanli::thread_safe_build() ? fits_chains : 1;
+    const bool fits_lean = sample_lean;
+    // F-31 gate (a) instrument (env-gated, off in every default run):
+    // FORTK_FITS_DUMP=<dir> writes fit<i>/chain_<c>.csv of UNCONSTRAINED
+    // draws (q0..q{np-1}, %.17g) for every fit of every arm, so the
+    // stock and lean batch arms compare per-fit ESS/R-hat offline.
+    const char* dump_env = std::getenv("FORTK_FITS_DUMP");
+    const std::string dumpdir = dump_env ? dump_env : "";
     std::vector<double> fit_walls((size_t)sample_fits, 0.0);
     double sink = 0;
     for (int i = 0; i < sample_fits; ++i) {
@@ -4724,17 +4823,55 @@ int main(int argc, char** argv) {
       fcfg.samples = sample_s;
       fcfg.max_depth = 10;
       const double tf0 = now_s();
-      auto res = stanli::run_nuts_chains(fexecs, fcfg, fnth);
-      fit_walls[(size_t)i] = now_s() - tf0;
-      for (const auto& r : res) {
-        if (!r.error.empty())
-          reject("fit " + std::to_string(i) + " chain failed: " + r.error);
-        if (!r.draws.empty()) sink += r.draws[0][0];
+      size_t fit_draws = 0;
+      std::vector<std::vector<std::vector<double>>> dumped;
+      if (fits_lean) {
+        std::vector<std::string> ferrs;
+        auto lres = fortk_f22::run_lean_chains(fexecs, fcfg, fnth,
+                                               sample_lean_stock_warmup, ferrs);
+        for (size_t c = 0; c < lres.size(); ++c) {
+          if (!ferrs[c].empty())
+            reject("fit " + std::to_string(i) + " chain failed: " + ferrs[c]);
+          if (!lres[c].draws.empty()) sink += lres[c].draws[0][0];
+          if (!dumpdir.empty()) dumped.push_back(std::move(lres[c].draws));
+          fit_draws = std::max(fit_draws, lres[c].draws.size());
+        }
+      } else {
+        auto res = stanli::run_nuts_chains(fexecs, fcfg, fnth);
+        for (const auto& r : res) {
+          if (!r.error.empty())
+            reject("fit " + std::to_string(i) + " chain failed: " + r.error);
+          if (!r.draws.empty()) sink += r.draws[0][0];
+          if (!dumpdir.empty()) dumped.push_back(r.draws);
+          fit_draws = std::max(fit_draws, r.draws.size());
+        }
       }
-      std::printf("FIT i=%d seed=%u chains=%d draws=%zu wall_s=%.6f\n",
-                  i, fcfg.seed, fits_chains,
-                  res.empty() ? 0 : res[0].draws.size(),
-                  fit_walls[(size_t)i]);
+      fit_walls[(size_t)i] = now_s() - tf0;
+      if (!dumpdir.empty()) {
+        const std::string fdir = dumpdir + "/fit" + std::to_string(i);
+        ::mkdir(dumpdir.c_str(), 0755);
+        ::mkdir(fdir.c_str(), 0755);
+        char cell[32];
+        for (size_t c = 0; c < dumped.size(); ++c) {
+          const std::string path =
+              fdir + "/chain_" + std::to_string(c + 1) + ".csv";
+          std::ofstream f(path);
+          for (int64_t k = 0; k < np; ++k)
+            f << (k ? "," : "") << "q" << k;
+          f << "\n";
+          for (const auto& d : dumped[c]) {
+            for (int64_t k = 0; k < np; ++k) {
+              std::snprintf(cell, sizeof cell, "%.17g", d[(size_t)k]);
+              f << (k ? "," : "") << cell;
+            }
+            f << "\n";
+          }
+          if (!f) reject("cannot write " + path);
+        }
+      }
+      std::printf("FIT i=%d seed=%u chains=%d draws=%zu wall_s=%.6f lean=%d\n",
+                  i, fcfg.seed, fits_chains, fit_draws,
+                  fit_walls[(size_t)i], fits_lean ? 1 : 0);
     }
     std::sort(fit_walls.begin(), fit_walls.end());
     double total = 0;
@@ -4742,10 +4879,11 @@ int main(int argc, char** argv) {
     std::printf("FITS_SUMMARY n=%d chains=%d warmup=%d samples=%d "
                 "threads=%d total_sample_s=%.6f med_fit_s=%.6f "
                 "min_fit_s=%.6f max_fit_s=%.6f fits_per_hour=%.1f "
-                "sink=%.6g\n",
+                "lean=%d stanc_mode=%s sink=%.6g\n",
                 sample_fits, fits_chains, sample_w, sample_s, fnth, total,
                 fit_walls[fit_walls.size() / 2], fit_walls.front(),
-                fit_walls.back(), 3600.0 * sample_fits / total, sink);
+                fit_walls.back(), 3600.0 * sample_fits / total, fits_lean,
+                g_stanc_mode.c_str(), sink);
   } else if (sample_w > 0 && sample_s > 0) {
     // F-9: --init pf — the walnutpie lane's Pathfinder-init protocol
     // (harness/run_pathfinder.py), in-tool: ONE multi-path pathfinder
