@@ -64,6 +64,7 @@
 #include <vector>
 
 #include <dlfcn.h>
+#include <dirent.h>
 #include <malloc.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -3613,6 +3614,12 @@ struct LeanResult {
   int64_t n_divergent_warmup = 0;
   double sum_accept_warmup = 0, sum_depth_warmup = 0, sum_leapfrog_warmup = 0;
   int n_windows = 0;
+  // F-27: early-exit echo (exit_iter = completed warmup iterations at the
+  // exit boundary, -1 = held full warmup; saved = warmup iters skipped).
+  int wexit_exit_iter = -1, wexit_saved = 0, wexit_gate1_sites = 0,
+      wexit_pilots_run = 0;
+  double wexit_eps_exit = 0, wexit_rhat = -1, wexit_lag1 = -1,
+         wexit_sdrift = -1, wexit_mdrift = -1;
 };
 
 // F-23: 64-bit FNV-1a over raw doubles — the adapted-state echo and the
@@ -3625,6 +3632,225 @@ inline uint64_t fnv_bytes(const void* p, size_t nbytes) {
     h *= 1099511628211ull;
   }
   return h;
+}
+
+// -------------------------------------------------------------------------
+// fortk F-27: warmup early-exit (--wexit, default OFF; requires --lean).
+// The W-21/W-22 port. Evidence base: W-21's --early-exit-warmup won
+// 1.3-2.4x wall where it exits but hurt the marginal class (arma11 -33%,
+// lsat -40%, hier_2pl -58% ESS); W-22 diagnosed the failure mode as STEP
+// drift late in warmup (victims +170% step while mass moved only +2-13%).
+// Gates: (1) step stability |log(eps_exit_j / eps_exit_{j-1})| < log(1.05)
+// across the last two adaptation windows AND loose mass stability
+// (L2 rel drift < 0.25, W-21's library mass tol); (2) a 50-draw pilot
+// burst with adaptation frozen: cross-chain R-hat proxy on lp__ < 1.01 +
+// mean lag-1 autocorrelation of lp__ < lag1_tol (calibrated on ONE dev
+// model, see logs/fortk-f27.md). Both pass => freeze + exit warmup.
+//
+// RNG discipline (bit-identity by construction): gate 1 reads only state
+// the stock path already computes (x_bar via a COPY of stepsize_adaptation,
+// inv_m after the window update) — zero draws. The pilot burst runs on a
+// CLONED rng + CLONED LeanNuts state, so BOTH the gate-2-fail path and
+// the no-exit path consume ZERO extra draws from the main stream; a run
+// where the gates never fire is draw-bit-identical to --lean without
+// --wexit (gate (a) md5). On the EXIT path the stream change is: arm L
+// consumes warmup iterations exit_iter..999 draws before sampling; arm X
+// starts sampling draws immediately after exit_iter — a behavioral arm,
+// statistical-gated.
+//
+// Cross-chain mechanics: the campaign runs 4 chains as 4 separate
+// processes (same topology as arm L, walls comparable). The cross-chain
+// gates aggregate through a file rendezvous in rz_dir: each chain writes
+// its per-boundary gate-1 numbers, polls until all --wexit-chains files
+// for that boundary exist, and (if all passed) writes its pilot stats and
+// polls again; every chain then computes the same deterministic aggregate
+// decision from the same files. Timeout => fail-safe HOLD (full warmup,
+// the always-reachable path). Files are written tmp+rename (atomic).
+// -------------------------------------------------------------------------
+struct WexitOpts {
+  bool on = false;
+  std::string rz_dir;
+  int chains = 4;
+  double lag1_tol = 0.0;  // set at parse time (calibrated constant)
+  double rhat_tol = 1.01;
+  double step_tol = 0.04879016416943205;  // |log(1.05)|
+  double mass_tol = 0.25;
+  int min_iter = 150;    // completed warmup iterations before any check
+  int pilot_draws = 50;
+  int force_iter = -1;   // diagnostic (calibration): force exit at boundary
+  double timeout_s = 300.0;
+};
+
+struct WexitRzRec {
+  uint32_t seed = 0;
+  bool g1 = false;
+  double eps = 0, sdrift = 0, mdrift = 0;
+  int pn = 0;
+  double pmean = 0, pvar = 0, plag1 = 0;
+};
+
+// One rendezvous record, single line, fixed field order.
+inline std::string wexit_rz_line(const WexitRzRec& r, int iter, bool pilot) {
+  std::ostringstream os;
+  os.precision(17);
+  os << "iter=" << iter << " seed=" << r.seed << " g1=" << (r.g1 ? 1 : 0)
+     << " eps=" << r.eps << " sdrift=" << r.sdrift << " mdrift=" << r.mdrift;
+  if (pilot)
+    os << " pn=" << r.pn << " pmean=" << r.pmean << " pvar=" << r.pvar
+       << " plag1=" << r.plag1;
+  return os.str();
+}
+
+inline bool wexit_rz_parse(const std::string& line, WexitRzRec& r, int& iter) {
+  unsigned g1 = 0, seed = 0;
+  if (std::sscanf(line.c_str(),
+                  "iter=%d seed=%u g1=%u eps=%lf sdrift=%lf mdrift=%lf",
+                  &iter, &seed, &g1, &r.eps, &r.sdrift, &r.mdrift) != 6)
+    return false;
+  r.seed = seed;
+  r.g1 = g1 != 0;
+  int pn = 0;
+  if (std::sscanf(line.c_str(), " pn=%d pmean=%lf pvar=%lf plag1=%lf", &pn,
+                  &r.pmean, &r.pvar, &r.plag1) == 4)
+    r.pn = pn;
+  return true;
+}
+
+inline void wexit_rz_write(const std::string& path, const std::string& body) {
+  const std::string tmp = path + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::trunc);
+    f << body << "\n";
+    if (!f) reject("wexit rendezvous write failed: " + tmp);
+  }
+  if (std::rename(tmp.c_str(), path.c_str()) != 0)
+    reject("wexit rendezvous rename failed: " + path);
+}
+
+inline std::vector<std::string> wexit_rz_list(const std::string& dir,
+                                              const std::string& prefix) {
+  std::vector<std::string> out;
+  DIR* d = ::opendir(dir.c_str());
+  if (!d) return out;
+  while (struct dirent* e = ::readdir(d)) {
+    const std::string nm = e->d_name;
+    if (nm.size() > prefix.size() &&
+        nm.compare(0, prefix.size(), prefix) == 0 &&
+        nm.substr(nm.size() - 4) != ".tmp")
+      out.push_back(nm);
+  }
+  ::closedir(d);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// Poll until `need` complete records with this prefix exist; false on
+// timeout (caller fails safe: hold warmup).
+inline bool wexit_rz_wait(const std::string& dir, const std::string& prefix,
+                          int need, double timeout_s,
+                          std::vector<WexitRzRec>& recs_out) {
+  const double t0 = now_s();
+  while (true) {
+    recs_out.clear();
+    for (const auto& nm : wexit_rz_list(dir, prefix)) {
+      std::ifstream f(dir + "/" + nm);
+      std::string line;
+      if (!std::getline(f, line)) continue;
+      WexitRzRec r;
+      int iter = 0;
+      if (wexit_rz_parse(line, r, iter)) recs_out.push_back(r);
+    }
+    if ((int)recs_out.size() >= need) return true;
+    if (now_s() - t0 > timeout_s) return false;
+    ::usleep(2000);
+  }
+}
+
+// Classic m-chain R-hat on the pilot lp__ series (summary-stat form:
+// per-chain n/mean/var). Degenerate zero within-variance => fail.
+inline double wexit_rhat(const std::vector<WexitRzRec>& rs) {
+  const double m = (double)rs.size();
+  if (rs.empty()) return std::numeric_limits<double>::infinity();
+  const double n = (double)rs[0].pn;
+  if (n < 2 || m < 2) return std::numeric_limits<double>::infinity();
+  double w = 0, gm = 0;
+  for (const auto& r : rs) {
+    w += r.pvar;
+    gm += r.pmean;
+  }
+  w /= m;
+  gm /= m;
+  double b = 0;
+  for (const auto& r : rs) b += (r.pmean - gm) * (r.pmean - gm);
+  b = n * b / (m - 1.0);
+  if (!(w > 0)) return std::numeric_limits<double>::infinity();
+  const double var_plus = ((n - 1.0) * w + b) / n;
+  return std::sqrt(var_plus / w);
+}
+
+inline double wexit_mean_lag1(const std::vector<WexitRzRec>& rs) {
+  double s = 0;
+  for (const auto& r : rs) s += r.plag1;
+  return rs.empty() ? std::numeric_limits<double>::infinity() : s / rs.size();
+}
+
+// Pilot burst on a CLONED stream + CLONED driver state: the main rng,
+// main LeanNuts point and main inv_m are never touched. Returns the lp__
+// series; fills mean/var(ddof=1)/lag-1 autocorr.
+inline std::vector<double> wexit_pilot(stanli::Executor& ex, stan::rng_t& rng,
+                                       int64_t n, const Eigen::VectorXd& inv_m,
+                                       const double* q, double eps,
+                                       int max_depth, int draws,
+                                       double& mean, double& var,
+                                       double& lag1) {
+  stan::rng_t rng_pilot = rng;          // stream copy (boost mixmax)
+  Eigen::VectorXd inv_m_pilot = inv_m;  // metric copy
+  LeanNuts pilot(ex, rng_pilot, n, inv_m_pilot.data(), eps, max_depth);
+  pilot.seed_partial(q);
+  pilot.eval_pot();
+  LeanNuts::TransitionOut po;
+  std::vector<double> lp((size_t)draws);
+  for (int k = 0; k < draws; ++k) {
+    pilot.transition(po);
+    lp[(size_t)k] = po.lp;
+  }
+  mean = var = lag1 = 0;
+  double ss = 0;
+  for (double v : lp) {
+    mean += v;
+    ss += v * v;
+  }
+  mean /= draws;
+  if (draws > 1) var = (ss - draws * mean * mean) / (draws - 1.0);
+  double num = 0, den = 0;
+  for (int k = 0; k + 1 < draws; ++k)
+    num += (lp[(size_t)k] - mean) * (lp[(size_t)k + 1] - mean);
+  for (int k = 0; k < draws; ++k) den += (lp[(size_t)k] - mean) * (lp[(size_t)k] - mean);
+  lag1 = den > 0 ? num / den : 0;
+  return lp;
+}
+
+// Single-chain gate-2 fallback (dev smoke only): split-half R-hat over the
+// 50 pilot draws (2 x 25) + full-series lag-1.
+inline double wexit_split_rhat(const std::vector<double>& lp) {
+  const int h = (int)lp.size() / 2;
+  if (h < 2) return std::numeric_limits<double>::infinity();
+  double m[2] = {0, 0}, s[2] = {0, 0};
+  for (int c = 0; c < 2; ++c) {
+    for (int k = 0; k < h; ++k) m[c] += lp[(size_t)(c * h + k)];
+    m[c] /= h;
+    for (int k = 0; k < h; ++k) {
+      const double d = lp[(size_t)(c * h + k)] - m[c];
+      s[c] += d * d;
+    }
+    s[c] /= h - 1.0;
+  }
+  const double w = 0.5 * (s[0] + s[1]);
+  const double gm = 0.5 * (m[0] + m[1]);
+  const double b = (double)h * ((m[0] - gm) * (m[0] - gm) + (m[1] - gm) * (m[1] - gm));
+  if (!(w > 0)) return std::numeric_limits<double>::infinity();
+  const double var_plus = (((double)h - 1.0) * w + b) / (double)h;
+  return std::sqrt(var_plus / w);
 }
 
 // The full lean arm: stock warmup (byte-identical to run_nuts's) + lean
@@ -3736,8 +3962,13 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
 // doubling, n/(n+5) regularization) and the Welford estimator are the same
 // code arm C executes, fed the same doubles in the same order (the F-22
 // finding: the lean loop's per-element arithmetic is bitwise stock's).
+// F-27: wx != nullptr enables --wexit (see WexitOpts). wx == nullptr is the
+// F-24/F-26 path, bit-for-bit (the wexit branch sits inside the stock
+// if(update) block and only reads/copies state + does file I/O; the pilot
+// runs on cloned streams).
 LeanResult run_lean_nuts_full(stanli::Executor& ex,
-                              const stanli::NutsConfig& cfg) {
+                              const stanli::NutsConfig& cfg,
+                              const WexitOpts* wx = nullptr) {
   using rng_t = stan::rng_t;
   LeanResult res;
   stan::callbacks::logger logger;
@@ -3780,6 +4011,14 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
   const int thin = cfg.thin > 0 ? cfg.thin : 1;
   LeanNuts::TransitionOut o;
   const bool trace = std::getenv("STANLI_DEBUG_LEAN_TRACE") != nullptr;
+  // F-27 (--wexit): per-boundary adapted-state snapshots (updated at EVERY
+  // window end, eligible or not, so the first eligible boundary can compare
+  // against its predecessor) + the early-exit latch.
+  double wx_prev_eps_exit = 0;
+  Eigen::VectorXd wx_prev_inv_m;
+  bool wx_have_prev = false;
+  bool wx_exit_now = false;
+  if (wx && !wx->rz_dir.empty()) ::mkdir(wx->rz_dir.c_str(), 0755);
   for (int i = 0; i < cfg.warmup; ++i) {
     lean.eps = nom_eps;  // sample_stepsize (jitter 0): epsilon_ = nom_epsilon_
     const double eps_used = nom_eps;
@@ -3799,9 +4038,137 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
     const bool update = va.learn_variance(inv_m, q_welford);
     if (update) {
       ++res.n_windows;
+      // F-27 (--wexit): snapshot the end-of-window adapted state BEFORE
+      // the stock probe + DA restart. x_bar is window-local until restart;
+      // the probe does not touch it. eps_exit = the eps this run would
+      // freeze if warmup ended at this boundary (complete_adaptation over
+      // a COPY of the adapter — the main DA state is untouched).
+      double wx_eps_exit = 0;
+      if (wx) {
+        stan::mcmc::stepsize_adaptation sa_snap = sa;
+        sa_snap.complete_adaptation(wx_eps_exit);
+      }
       lean.init_stepsize(nom_eps);
       sa.set_mu(std::log(10.0 * nom_eps));
       sa.restart();
+      if (wx) {
+        // Probe eps = the boundary's fresh init_stepsize result (the
+        // per-window state-point step measurement; diagnostic — the gate
+        // uses the x_bar encoding, pre-stated in the log).
+        const double wx_probe_eps = nom_eps;
+        const bool wx_eligible =
+            (i + 1 >= wx->min_iter) &&
+            (cfg.warmup - (i + 1) > wx->pilot_draws);
+        const bool forced = (i == wx->force_iter);
+        // GATE 1 (W-22): step drift across the last two windows, primary;
+        // mass drift, loose (victims drifted step +170% at mass +2-13%).
+        double wx_sdrift = -1, wx_mdrift = -1;
+        bool wx_g1 = false;
+        if (wx_have_prev) {
+          wx_sdrift =
+              std::fabs(std::log(wx_eps_exit / wx_prev_eps_exit));
+          const Eigen::VectorXd d = inv_m - wx_prev_inv_m;
+          wx_mdrift = d.norm() / wx_prev_inv_m.norm();
+          wx_g1 = wx_eligible && wx_sdrift < wx->step_tol &&
+                  wx_mdrift < wx->mass_tol;
+        }
+        if (forced) wx_g1 = true;
+        if (wx_eligible || forced) {
+          ++res.wexit_gate1_sites;
+          std::printf("WEXIT_BOUNDARY iter=%d eps_exit=%.17g "
+                      "probe_eps=%.17g sdrift=%.6f mdrift=%.6f g1=%d\n",
+                      i + 1, wx_eps_exit, wx_probe_eps, wx_sdrift,
+                      wx_mdrift, (int)wx_g1);
+        }
+        bool exit_decision = false;
+        if (wx_g1) {
+          if (forced) {
+            exit_decision = true;  // calibration bypass, no gates
+          } else if (wx->chains <= 1) {
+            // Single-chain dev mode: split-half R-hat + own lag-1.
+            double pm, pv, lag1;
+            const std::vector<double> lp = wexit_pilot(
+                ex, rng, n, inv_m, lean.pt_q(lean.W), wx_eps_exit,
+                cfg.max_depth, wx->pilot_draws, pm, pv, lag1);
+            ++res.wexit_pilots_run;
+            const double rh = wexit_split_rhat(lp);
+            exit_decision = rh < wx->rhat_tol && lag1 < wx->lag1_tol;
+            res.wexit_rhat = rh;
+            res.wexit_lag1 = lag1;
+            std::printf("WEXIT_PILOT iter=%d chains=1 rhat=%.6f "
+                        "lag1=%.6f pmean=%.17g pvar=%.6f decision=%d\n",
+                        i + 1, rh, lag1, pm, pv, (int)exit_decision);
+          } else {
+            // Cross-chain file rendezvous. Phase 1: my gate-1 numbers.
+            WexitRzRec mine;
+            mine.seed = cfg.seed;
+            mine.g1 = wx_g1;
+            mine.eps = wx_eps_exit;
+            mine.sdrift = wx_sdrift;
+            mine.mdrift = wx_mdrift;
+            const std::string bpre = "b" + std::to_string(i + 1) + ".";
+            wexit_rz_write(wx->rz_dir + "/" + bpre + std::to_string(cfg.seed),
+                           wexit_rz_line(mine, i + 1, false));
+            std::vector<WexitRzRec> recs;
+            bool quorum = wexit_rz_wait(wx->rz_dir, bpre, wx->chains,
+                                        wx->timeout_s, recs);
+            bool all_g1 = quorum;
+            if (quorum)
+              for (const auto& r : recs) all_g1 = all_g1 && r.g1;
+            if (!quorum)
+              std::printf("WEXIT_RZ_TIMEOUT iter=%d phase=1\n", i + 1);
+            if (all_g1) {
+              // Phase 2: my 50-draw pilot on the CLONED stream.
+              double pm, pv, lag1;
+              wexit_pilot(ex, rng, n, inv_m, lean.pt_q(lean.W),
+                          wx_eps_exit, cfg.max_depth, wx->pilot_draws, pm,
+                          pv, lag1);
+              ++res.wexit_pilots_run;
+              mine.pn = wx->pilot_draws;
+              mine.pmean = pm;
+              mine.pvar = pv;
+              mine.plag1 = lag1;
+              const std::string ppre = "p" + std::to_string(i + 1) + ".";
+              wexit_rz_write(
+                  wx->rz_dir + "/" + ppre + std::to_string(cfg.seed),
+                  wexit_rz_line(mine, i + 1, true));
+              quorum = wexit_rz_wait(wx->rz_dir, ppre, wx->chains,
+                                     wx->timeout_s, recs);
+              if (!quorum) {
+                std::printf("WEXIT_RZ_TIMEOUT iter=%d phase=2\n", i + 1);
+              } else {
+                const double rh = wexit_rhat(recs);
+                const double mlag1 = wexit_mean_lag1(recs);
+                exit_decision = rh < wx->rhat_tol && mlag1 < wx->lag1_tol;
+                res.wexit_rhat = rh;
+                res.wexit_lag1 = mlag1;
+                std::printf("WEXIT_PILOT iter=%d chains=%d rhat=%.6f "
+                            "lag1=%.6f my_lag1=%.6f pmean=%.17g pvar=%.6f "
+                            "decision=%d\n",
+                            i + 1, wx->chains, rh, mlag1, lag1, pm, pv,
+                            (int)exit_decision);
+              }
+            }
+          }
+        }
+        if (exit_decision) {
+          // EXIT: freeze at eps_exit (= what gate 2 piloted), skip the
+          // remaining warmup windows + term buffer. The main stream/state
+          // were never touched by the pilot. Documented stream change vs
+          // arm L: sampling draws start immediately after iteration i.
+          nom_eps = wx_eps_exit;
+          res.wexit_exit_iter = i + 1;
+          res.wexit_saved = cfg.warmup - (i + 1);
+          res.wexit_eps_exit = wx_eps_exit;
+          res.wexit_sdrift = wx_sdrift;
+          res.wexit_mdrift = wx_mdrift;
+          wx_exit_now = true;
+        }
+        wx_prev_eps_exit = wx_eps_exit;
+        wx_prev_inv_m = inv_m;
+        wx_have_prev = true;
+      }
+      if (wx_exit_now) break;
     }
 
     if (trace) {
@@ -3827,10 +4194,25 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
     }
   }
   // disengage_adaptation: complete_adaptation sets nom_eps = exp(x_bar).
+  // F-27: after an early exit the adapter was just restart()ed (counter 0),
+  // so this is structurally a no-op and nom_eps stays the gate-2-piloted
+  // eps_exit; on the held/full path it is exactly stock's disengage.
   sa.complete_adaptation(nom_eps);
   res.warmup_s = now_s() - tw0;
   res.eps_frozen = nom_eps;
   res.inv_metric_frozen.assign(inv_m.data(), inv_m.data() + n);
+  if (wx) {
+    if (res.wexit_exit_iter > 0)
+      std::printf("WEXIT_EXIT exit_iter=%d saved=%d eps_frozen=%.17g "
+                  "rhat=%.6f lag1=%.6f sdrift=%.6f mdrift=%.6f pilots=%d\n",
+                  res.wexit_exit_iter, res.wexit_saved, res.wexit_eps_exit,
+                  res.wexit_rhat, res.wexit_lag1, res.wexit_sdrift,
+                  res.wexit_mdrift, res.wexit_pilots_run);
+    else
+      std::printf("WEXIT_HELD sites=%d pilots=%d (full warmup, "
+                  "stock path)\n",
+                  res.wexit_gate1_sites, res.wexit_pilots_run);
+  }
 
   const double tl0 = now_s();
   for (int i = 0; i < cfg.samples; ++i) {
@@ -3864,11 +4246,13 @@ cg_sample_run(stanli::Executor& ex, const stanli::NutsConfig& cfg,
 }
 
 __attribute__((noinline)) static fortk_f22::LeanResult cg_lean_run(
-    stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup) {
+    stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup,
+    const fortk_f22::WexitOpts* wx) {
   // F-23: --lean defaults to lean-from-iteration-0; --lean-stock-warmup
   // selects the F-22 two-phase fallback (stock warmup, frozen handoff).
+  // F-27: wx (from --wexit) rides the lean-from-0 driver only.
   if (stock_warmup) return fortk_f22::run_lean_nuts(ex, cfg);
-  return fortk_f22::run_lean_nuts_full(ex, cfg);
+  return fortk_f22::run_lean_nuts_full(ex, cfg, wx);
 }
 
 
@@ -3901,6 +4285,8 @@ int main(int argc, char** argv) {
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
                  "[--lean [--lean-stock-warmup]] [--sample-arm 0|1] "
+                 "[--wexit [--wexit-rz DIR] [--wexit-chains N] "
+                 "[--wexit-lag1 T] [--wexit-force-iter B]] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -3932,6 +4318,21 @@ int main(int argc, char** argv) {
   bool sample_lean = false;
   bool sample_lean_stock_warmup = false;
   int sample_arm = -1;
+  // F-27 (pre-registered): --wexit = warmup early-exit with the W-21/22
+  // quality gates (step-drift gate + 50-draw pilot burst with cross-chain
+  // R-hat + lag-1 gates), DEFAULT OFF. Requires --lean (the flagship
+  // lean-from-0 driver; the stock library loop is not instrumented —
+  // stated in logs/fortk-f27.md). Without the flag nothing below executes
+  // and every default-path byte is unchanged. --wexit-rz = the cross-chain
+  // file-rendezvous dir shared by the run's chain processes (fresh per
+  // run, created by the campaign driver; the tool also mkdirs it);
+  // --wexit-chains = rendezvous arity (default 4, the R-hat convention;
+  // 1 = single-chain split-half dev mode); --wexit-lag1 = diagnostic
+  // override of the calibrated lag-1 threshold; --wexit-force-iter =
+  // calibration-only forced exit at one boundary (never in campaign).
+  fortk_f22::WexitOpts wexit_opts;  // lag1_tol default set below (const)
+  const double WEXIT_LAG1_TOL = 0.0;  // calibrated; filled at calibration
+  bool sample_wexit = false;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
   // run's seed separately so sibling chain processes (different --seed each)
@@ -3990,12 +4391,41 @@ int main(int argc, char** argv) {
     else if (a == "--lean-stock-warmup") {
       sample_lean = true;
       sample_lean_stock_warmup = true;
+    }
+    // F-27 plumbing: --wexit (+ options). Parse-time validation keeps the
+    // default path byte-identical: nothing here runs without the flags.
+    else if (a == "--wexit") {
+      sample_wexit = true;
+    } else if (a == "--wexit-rz" && i + 1 < argc) {
+      wexit_opts.rz_dir = argv[++i];
+    } else if (a == "--wexit-chains" && i + 1 < argc) {
+      wexit_opts.chains = std::stoi(argv[++i]);
+      if (wexit_opts.chains < 1) reject("--wexit-chains must be >= 1");
+    } else if (a == "--wexit-lag1" && i + 1 < argc) {
+      wexit_opts.lag1_tol = std::stod(argv[++i]);
+    } else if (a == "--wexit-force-iter" && i + 1 < argc) {
+      wexit_opts.force_iter = std::stoi(argv[++i]) - 1;  // to 0-indexed
     } else if (a == "--sample-arm" && i + 1 < argc) {
       sample_arm = std::stoi(argv[++i]);
       if (sample_arm != 0 && sample_arm != 1)
         reject("--sample-arm must be 0 or 1");
     }
     else reject("unknown arg " + a);
+  }
+  // F-27 validation: --wexit rides the lean-from-0 driver only (charter's
+  // lean-first scope, stated in the log); the rendezvous needs a dir for
+  // multi-chain runs. The calibrated lag1 default applies unless the
+  // diagnostic override was given on the command line.
+  if (sample_wexit) {
+    if (!sample_lean || sample_lean_stock_warmup)
+      reject("--wexit requires --lean (lean-from-0 driver)");
+    if (wexit_opts.lag1_tol == 0.0 && WEXIT_LAG1_TOL > 0.0)
+      wexit_opts.lag1_tol = WEXIT_LAG1_TOL;
+    if (wexit_opts.lag1_tol <= 0.0)
+      reject("--wexit lag1 threshold not calibrated/valid");
+    if (wexit_opts.rz_dir.empty())
+      wexit_opts.rz_dir = outdir + "/wexit_rz";
+    wexit_opts.on = true;
   }
   if (name.empty()) {
     size_t q = input.find_last_of('/');
@@ -4896,7 +5326,8 @@ int main(int argc, char** argv) {
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
       if (sample_lean) {
-        lean_res = cg_lean_run(ex1, cfg, sample_lean_stock_warmup);
+        lean_res = cg_lean_run(ex1, cfg, sample_lean_stock_warmup,
+                              sample_wexit ? &wexit_opts : nullptr);
         d1 = lean_res.draws;
         st1 = lean_res.stats;
       } else {
@@ -5027,6 +5458,14 @@ int main(int argc, char** argv) {
       for (double mv : lean_res.inv_metric_frozen)
         std::fprintf(stdout, " %.17g", mv);
       std::fprintf(stdout, "\n");
+      // F-27: machine-readable early-exit summary (the exit-iteration
+      // table's source; exit_iter -1 = held full warmup).
+      std::printf("WEXIT_SUMMARY exit_iter=%d saved=%d sites=%d pilots=%d "
+                  "eps_frozen=%.17g rhat=%.6f lag1=%.6f\n",
+                  lean_res.wexit_exit_iter, lean_res.wexit_saved,
+                  lean_res.wexit_gate1_sites, lean_res.wexit_pilots_run,
+                  lean_res.wexit_eps_exit, lean_res.wexit_rhat,
+                  lean_res.wexit_lag1);
     }
     // F-8 plumbing: fused (ex1) draws CSV, constrained columns via the
     // model's views — same production path stanli_run uses (params in,
