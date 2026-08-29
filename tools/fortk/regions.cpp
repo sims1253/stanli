@@ -2956,9 +2956,9 @@ struct LeanNuts {
   double* z_init;  // F-23: init_stepsize probe save/restore block
   double z_init_V = 0;
   double *d_zpf;                                      // per-depth points
-  double *rho, *rho_f, *rho_b, *rho_ext;
+  double *rho, *rho_f, *rho_b;
   double *p_ff, *ps_ff, *p_fb, *ps_fb, *p_bf, *ps_bf, *p_bb, *ps_bb;
-  double *d_pi, *d_psi, *d_ri, *d_pf, *d_psf, *d_rf, *d_rs;  // per-depth
+  double *d_pi, *d_psi, *d_ri, *d_pf, *d_psf, *d_rf;  // per-depth
   double W_V = 0, fwd_V = 0, bck_V = 0, sample_V = 0, prop_V = 0;
   std::vector<double> d_zpf_V;
 
@@ -2982,27 +2982,24 @@ struct LeanNuts {
     // `ps_point z_init(this->z_)` — q, p, g, V; the metric is NOT part of
     // the saved slice, exactly as the stock ps_point-level copy slices).
     const int64_t ozinit = take(nb);
-    const int64_t orho = take(n), orhof = take(n), orhob = take(n),
-                  orext = take(n);
+    const int64_t orho = take(n), orhof = take(n), orhob = take(n);
     const int64_t off_ff = take(n), ops_ff = take(n), off_fb = take(n),
                   ops_fb = take(n), off_bf = take(n), ops_bf = take(n),
                   off_bb = take(n), ops_bb = take(n);
     const int64_t opi = take(n * slots), opsi = take(n * slots),
                   ori = take(n * slots), opf = take(n * slots),
-                  opsf = take(n * slots), orf = take(n * slots),
-                  ors = take(n * slots);
+                  opsf = take(n * slots), orf = take(n * slots);
     arena_.assign((size_t)off, 0.0);
     double* a = arena_.data();
     W = a + oW; z_fwd = a + ofwd; z_bck = a + obck; z_sample = a + osample;
     z_propose = a + oprop; d_zpf = a + ozpf;
     z_init = a + ozinit;
     rho = a + orho; rho_f = a + orhof; rho_b = a + orhob;
-    rho_ext = a + orext;
     p_ff = a + off_ff; ps_ff = a + ops_ff; p_fb = a + off_fb;
     ps_fb = a + ops_fb; p_bf = a + off_bf; ps_bf = a + ops_bf;
     p_bb = a + off_bb; ps_bb = a + ops_bb;
     d_pi = a + opi; d_psi = a + opsi; d_ri = a + ori; d_pf = a + opf;
-    d_psf = a + opsf; d_rf = a + orf; d_rs = a + ors;
+    d_psf = a + opsf; d_rf = a + orf;
     d_zpf_V.assign((size_t)slots, 0.0);
   }
 
@@ -3021,10 +3018,10 @@ struct LeanNuts {
   // eps*g, which is bit-identical to stock's p -= eps * (-grad) and skips
   // the negation pass. Domain error => V = +inf with a zero gradient
   // (stock's divergence semantics on this seam).
-  inline void eval_pot() {
-    double* q = pt_q(W);
+  inline void eval_pot_nosync() {
+    // Caller has already stored q into ex.params_data() (the fused drift
+    // sweep writes both); standalone callers use eval_pot().
     double* g = pt_g(W);
-    std::memcpy(ex.params_data(), q, sizeof(double) * (size_t)n);
     double value;
     try {
       value = ex.gradient(g);
@@ -3035,54 +3032,66 @@ struct LeanNuts {
     }
   }
 
-  // T + V at the working point. F-23 (bitwise warmup): the reductions go
-  // through Eigen's inner product over Map views — stock's T is
-  // `0.5 * z.p.dot(z.inv_e_metric_.cwiseProduct(z.p))` over VectorXd, and
-  // Eigen 5.0.1's inner_product_impl accumulates 4-way packet lanes +
-  // predux + a scalar tail, which no sequential hand loop reproduces.
-  // Alignment selects load MODES only, never the summation order, so the
-  // Map path is lane-identical to stock's. (The F-22 hand loops matched
-  // every draw comparison because the ulp differences they left in
-  // sum_metro_prob only surface in accept_stat__ — printed at 6
-  // significant digits — and never flipped a draw branch; dual averaging
-  // consumes accept_stat EVERY warmup iteration, so the warmup needs the
-  // exact reduction.)
-  inline double H_working() {
-    Eigen::Map<const Eigen::VectorXd> p(pt_p(W), n);
-    return 0.5 * p.dot(Eigen::Map<const Eigen::VectorXd>(inv_m, n)
-                           .cwiseProduct(p)) +
-           W_V;
+  inline void eval_pot() {
+    std::memcpy(ex.params_data(), pt_q(W), sizeof(double) * (size_t)n);
+    eval_pot_nosync();
   }
 
-  inline double dot_map(const double* a, const double* b) {
-    return Eigen::Map<const Eigen::VectorXd>(a, n)
-        .dot(Eigen::Map<const Eigen::VectorXd>(b, n));
+  // T at a momentum vector, sequential scalar accumulation i = 0..n-1.
+  // F-24 (pass-fusion, statistical-gated): the F-23 Map dot went through
+  // Eigen's 4-way packet-lane reduction; the fused leaf sweep accumulates
+  // the SAME per-element products (inv_m[i]*p[i])*p[i] in sequential
+  // order — the deliberate, charter-accepted summation-order change
+  // (draws are no longer bitwise arm C; gate (a) is statistical).
+  // Consumers: H_working (transition H0 + init_stepsize probes), the
+  // leaf sweep's T, and the transition epilogue's energy — all one order.
+  inline double T_seq(const double* p) const {
+    double t = 0;
+    for (int64_t i = 0; i < n; ++i) t += (inv_m[i] * p[i]) * p[i];
+    return t;
   }
 
-  // compute_criterion(p_sharp_minus, p_sharp_plus, rho): stock checks the
-  // plus end first with short-circuit — mirrored, including the dot path.
-  inline bool crit(const double* ps_minus, const double* ps_plus,
-                   const double* r) {
-    return dot_map(ps_plus, r) > 0 && dot_map(ps_minus, r) > 0;
-  }
+  inline double H_working() { return 0.5 * T_seq(pt_p(W)) + W_V; }
 
   inline double lse(double a, double b) {
     return stan::math::log_sum_exp(a, b);
   }
 
-  // One leapfrog step of the working point (sign already folded into
-  // eps). base_leapfrog::evolve passes 0.5*epsilon to BOTH kicks — the
-  // half factor lives in the caller, not the kick.
-  inline void leapfrog(double eps_signed) {
+  // F-24 pass-fusion. One leapfrog step of the working point (sign
+  // already folded into eps), split so the LEAF can fuse the second
+  // momentum kick with its epilogue stores:
+  //   leapfrog_pre: sweep A = {kick1, drift, executor-param store} —
+  //     forward fusion, per-element arithmetic IDENTICAL to the unfused
+  //     passes; the param store replaces eval_pot's memcpy — then the
+  //     gradient fetch.
+  //   kick2: the second momentum half-kick (standalone users: H only).
+  // base_leapfrog::evolve passes 0.5*epsilon to BOTH kicks — the half
+  // factor lives in the caller, not the kick.
+  inline void leapfrog_pre(double eps_signed) {
     const double half = 0.5 * eps_signed;
     double* q = pt_q(W);
     double* p = pt_p(W);
     double* g = pt_g(W);
+    double* prm = ex.params_data();
+    for (int64_t i = 0; i < n; ++i) {
+      p[i] += half * g[i];
+      const double qi = q[i] + eps_signed * (inv_m[i] * p[i]);
+      q[i] = qi;
+      prm[i] = qi;
+    }
+    eval_pot_nosync();
+  }
+
+  inline void kick2(double eps_signed) {
+    const double half = 0.5 * eps_signed;
+    double* p = pt_p(W);
+    double* g = pt_g(W);
     for (int64_t i = 0; i < n; ++i) p[i] += half * g[i];
-    for (int64_t i = 0; i < n; ++i)
-      q[i] += eps_signed * (inv_m[i] * p[i]);
-    eval_pot();
-    for (int64_t i = 0; i < n; ++i) p[i] += half * g[i];
+  }
+
+  inline void leapfrog(double eps_signed) {
+    leapfrog_pre(eps_signed);
+    kick2(eps_signed);
   }
 
   // build_tree over flat slots. Vector arguments are pointers into the
@@ -3093,9 +3102,33 @@ struct LeanNuts {
                   double sign, int& n_leapfrog, double& log_sum_weight,
                   double& sum_metro) {
     if (depth == 0) {
-      leapfrog(sign * eps);
+      const double eps_s = sign * eps;
+      leapfrog_pre(eps_s);
       ++n_leapfrog;
-      double h = H_working();
+      // F-24 leaf sweep B: second kick + p_sharp (beg = end at a leaf) +
+      // rho accumulation + endpoint momenta + the kinetic sum T, ONE pass
+      // (was: kick2 pass, Map cwise+dot H, ps_beg pass, ps_end memcpy,
+      // rho pass, two endpoint memcpys). Per-element arithmetic identical
+      // to the unfused version; T accumulates sequentially (see T_seq) —
+      // the statistical-gated summation-order change.
+      double T = 0;
+      {
+        const double half = 0.5 * eps_s;
+        double* p = pt_p(W);
+        double* g = pt_g(W);
+        for (int64_t i = 0; i < n; ++i) {
+          const double pi = p[i] + half * g[i];
+          p[i] = pi;
+          const double psi = inv_m[i] * pi;
+          ps_beg[i] = psi;
+          ps_end[i] = psi;
+          r[i] += pi;
+          p_beg_out[i] = pi;
+          p_end_out[i] = pi;
+          T += psi * pi;
+        }
+      }
+      double h = 0.5 * T + W_V;
       if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
       if ((h - H0) > 1000.0) divergent = true;
       log_sum_weight = lse(log_sum_weight, H0 - h);
@@ -3104,12 +3137,6 @@ struct LeanNuts {
       else
         sum_metro += std::exp(H0 - h);
       copy_pt(z_prop, z_prop_V, W, W_V);
-      const double* p = pt_p(W);
-      for (int64_t i = 0; i < n; ++i) ps_beg[i] = inv_m[i] * p[i];
-      std::memcpy(ps_end, ps_beg, sizeof(double) * (size_t)n);
-      for (int64_t i = 0; i < n; ++i) r[i] += p[i];
-      std::memcpy(p_beg_out, p, sizeof(double) * (size_t)n);
-      std::memcpy(p_end_out, p, sizeof(double) * (size_t)n);
       return !divergent;
     }
     const int64_t n64 = n;
@@ -3146,17 +3173,27 @@ struct LeanNuts {
       if (unif() < accept_prob)
         copy_pt(z_prop, z_prop_V, z_prop_final, zpf_V);
     }
-    double* rho_sub = d_rs + depth * n64;
-    for (int64_t i = 0; i < n; ++i) rho_sub[i] = rho_init[i] + rho_final[i];
-    for (int64_t i = 0; i < n; ++i) r[i] += rho_sub[i];
-    bool persist = crit(ps_beg, ps_end, rho_sub);
-    for (int64_t i = 0; i < n; ++i)
-      rho_sub[i] = rho_init[i] + p_final_beg[i];
-    persist &= crit(ps_beg, ps_final_beg, rho_sub);
-    for (int64_t i = 0; i < n; ++i)
-      rho_sub[i] = rho_final[i] + p_init_end[i];
-    persist &= crit(ps_init_end, ps_end, rho_sub);
-    return persist;
+    // F-24 dot-batching: the subtree merge's three rho sums and all SIX
+    // criterion dots in ONE sweep (was: 3 compute loops + r-update loop +
+    // up to 6 Eigen inner_product dispatches over materialized rho_sub/
+    // rho_ext buffers, now deleted from the arena). Per-element products
+    // identical to the unfused dots; sequential accumulation order
+    // (statistical-gated); stock's plus-dot-first short-circuit dropped —
+    // all six dots always computed.
+    double d1p = 0, d1m = 0, d2p = 0, d2m = 0, d3p = 0, d3m = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      const double rs = rho_init[i] + rho_final[i];
+      r[i] += rs;
+      const double e1 = rho_init[i] + p_final_beg[i];
+      const double e2 = rho_final[i] + p_init_end[i];
+      d1p += ps_end[i] * rs;
+      d1m += ps_beg[i] * rs;
+      d2p += ps_final_beg[i] * e1;
+      d2m += ps_beg[i] * e1;
+      d3p += ps_end[i] * e2;
+      d3m += ps_init_end[i] * e2;
+    }
+    return d1p > 0 && d1m > 0 && d2p > 0 && d2m > 0 && d3p > 0 && d3m > 0;
   }
 
   struct TransitionOut {
@@ -3170,24 +3207,31 @@ struct LeanNuts {
   // previous transition's z_sample — the C.1 endpoint-threading invariant,
   // maintained directly) and on exit (z_sample's triple copied back).
   void transition(TransitionOut& o) {
-    double* p = pt_p(W);
-    for (int64_t i = 0; i < n; ++i)
-      p[i] = norm() / std::sqrt(inv_m[i]);
+    // F-24 prologue fusion: momentum draw + the four endpoint momentum
+    // pairs + p_sharp + rho in ONE sweep (was: draw loop + two store
+    // loops + six memcpys). RNG draw order per element unchanged.
+    {
+      double* p = pt_p(W);
+      for (int64_t i = 0; i < n; ++i) {
+        const double pi = norm() / std::sqrt(inv_m[i]);
+        p[i] = pi;
+        p_ff[i] = pi;
+        p_fb[i] = pi;
+        p_bf[i] = pi;
+        p_bb[i] = pi;
+        rho[i] = pi;
+        const double psi = inv_m[i] * pi;
+        ps_ff[i] = psi;
+        ps_fb[i] = psi;
+        ps_bf[i] = psi;
+        ps_bb[i] = psi;
+      }
+    }
 
     copy_pt(z_fwd, fwd_V, W, W_V);
     copy_pt(z_bck, bck_V, z_fwd, fwd_V);
     copy_pt(z_sample, sample_V, z_fwd, fwd_V);
     copy_pt(z_propose, prop_V, z_fwd, fwd_V);
-
-    for (int64_t i = 0; i < n; ++i) p_ff[i] = p[i];
-    for (int64_t i = 0; i < n; ++i) ps_ff[i] = inv_m[i] * p[i];
-    std::memcpy(p_fb, p_ff, sizeof(double) * (size_t)n);
-    std::memcpy(ps_fb, ps_ff, sizeof(double) * (size_t)n);
-    std::memcpy(p_bf, p_ff, sizeof(double) * (size_t)n);
-    std::memcpy(ps_bf, ps_ff, sizeof(double) * (size_t)n);
-    std::memcpy(p_bb, p_ff, sizeof(double) * (size_t)n);
-    std::memcpy(ps_bb, ps_ff, sizeof(double) * (size_t)n);
-    std::memcpy(rho, p, sizeof(double) * (size_t)n);
 
     double log_sum_weight = 0;
     double H0 = H_working();
@@ -3204,18 +3248,22 @@ struct LeanNuts {
 
       if (unif() > 0.5) {
         copy_pt(W, W_V, z_fwd, fwd_V);
-        std::memcpy(rho_b, rho, sizeof(double) * (size_t)n);
-        std::memcpy(p_bf, p_ff, sizeof(double) * (size_t)n);
-        std::memcpy(ps_bf, ps_ff, sizeof(double) * (size_t)n);
+        for (int64_t i = 0; i < n; ++i) {  // F-24: 3 memcpys -> 1 sweep
+          rho_b[i] = rho[i];
+          p_bf[i] = p_ff[i];
+          ps_bf[i] = ps_ff[i];
+        }
         valid_subtree = build_tree(depth, z_propose, prop_V, ps_fb, ps_ff,
                                    rho_f, p_fb, p_ff, H0, 1, n_leapfrog,
                                    lsw_sub, sum_metro);
         copy_pt(z_fwd, fwd_V, W, W_V);
       } else {
         copy_pt(W, W_V, z_bck, bck_V);
-        std::memcpy(rho_f, rho, sizeof(double) * (size_t)n);
-        std::memcpy(p_fb, p_bb, sizeof(double) * (size_t)n);
-        std::memcpy(ps_fb, ps_bb, sizeof(double) * (size_t)n);
+        for (int64_t i = 0; i < n; ++i) {  // F-24: 3 memcpys -> 1 sweep
+          rho_f[i] = rho[i];
+          p_fb[i] = p_bb[i];
+          ps_fb[i] = ps_bb[i];
+        }
         valid_subtree = build_tree(depth, z_propose, prop_V, ps_bf, ps_bb,
                                    rho_b, p_bf, p_bb, H0, -1, n_leapfrog,
                                    lsw_sub, sum_metro);
@@ -3233,25 +3281,37 @@ struct LeanNuts {
       }
       log_sum_weight = lse(log_sum_weight, lsw_sub);
 
-      for (int64_t i = 0; i < n; ++i) rho[i] = rho_b[i] + rho_f[i];
-      bool persist = crit(ps_bb, ps_ff, rho);
-      for (int64_t i = 0; i < n; ++i) rho_ext[i] = rho_b[i] + p_fb[i];
-      persist &= crit(ps_bb, ps_fb, rho_ext);
-      for (int64_t i = 0; i < n; ++i) rho_ext[i] = rho_f[i] + p_bf[i];
-      persist &= crit(ps_bf, ps_ff, rho_ext);
-      if (!persist) break;
+      // F-24 dot-batching: the top-level merge's three rho sums and six
+      // criterion dots in ONE sweep (rho is SET here, as before; the two
+      // rho_ext temporaries are folded into locals). Same mapping as the
+      // build_tree merge: crit(ps_bb, ps_ff, rho), crit(ps_bb, ps_fb,
+      // rho_b+p_fb), crit(ps_bf, ps_ff, rho_f+p_bf).
+      {
+        double d1p = 0, d1m = 0, d2p = 0, d2m = 0, d3p = 0, d3m = 0;
+        for (int64_t i = 0; i < n; ++i) {
+          const double rs = rho_b[i] + rho_f[i];
+          rho[i] = rs;
+          const double e1 = rho_b[i] + p_fb[i];
+          const double e2 = rho_f[i] + p_bf[i];
+          d1p += ps_ff[i] * rs;
+          d1m += ps_bb[i] * rs;
+          d2p += ps_fb[i] * e1;
+          d2m += ps_bb[i] * e1;
+          d3p += ps_ff[i] * e2;
+          d3m += ps_bf[i] * e2;
+        }
+        if (!(d1p > 0 && d1m > 0 && d2p > 0 && d2m > 0 && d3p > 0 &&
+              d3m > 0))
+          break;
+      }
     }
 
     // Epilogue: the chain state becomes z_sample (q, V, g — and p, for
     // the energy report). The next transition carries the triple.
     copy_pt(W, W_V, z_sample, sample_V);
-    {
-      // energy = H(z_sample) — same Map reduction as H_working.
-      Eigen::Map<const Eigen::VectorXd> ps(pt_p(z_sample), n);
-      o.energy = 0.5 * ps.dot(Eigen::Map<const Eigen::VectorXd>(inv_m, n)
-                                  .cwiseProduct(ps)) +
-                 sample_V;
-    }
+    // energy = H(z_sample) — the same sequential T reduction as H_working
+    // and the leaf sweep (F-24: one order everywhere).
+    o.energy = 0.5 * T_seq(pt_p(z_sample)) + sample_V;
     o.lp = -sample_V;
     o.accept = sum_metro / (double)n_leapfrog;
     o.depth = depth;
@@ -4756,6 +4816,13 @@ int main(int argc, char** argv) {
           wd > 0 ? lean_res.sum_leapfrog_warmup / wd : 0.0,
           wd > 0 ? lean_res.sum_depth_warmup / wd : 0.0,
           wd > 0 ? lean_res.sum_accept_warmup / wd : 0.0);
+      // F-24 gate (a): value-level adapted-metric echo (statistical arm
+      // needs max-rel-diffs vs stock's adaptation, not just the FNV).
+      std::fprintf(stdout, "LEAN_METRIC n=%zu",
+                   lean_res.inv_metric_frozen.size());
+      for (double mv : lean_res.inv_metric_frozen)
+        std::fprintf(stdout, " %.17g", mv);
+      std::fprintf(stdout, "\n");
     }
     // F-8 plumbing: fused (ex1) draws CSV, constrained columns via the
     // model's views — same production path stanli_run uses (params in,
