@@ -713,6 +713,58 @@ struct Emitter {
     const int s = op.in[k];
     return is_internal(s) ? p.iadj_off.count(s) != 0 : L.has_adj(s);
   }
+
+  // F-25: la zero-init elimination. The bwd's local-adjoint array is
+  // memset to zero today; a backward write onto those zeros is
+  // arithmetically a plain store, so the FIRST write of a slot's cells
+  // (full-range elementwise loop, single statement, or a block-of-4 final
+  // combine — each cell written exactly once) can take "=" and the array
+  // memset is dropped when every internal-adjoint slot got such a first
+  // write. Sites that write a cell more than once before it is read
+  // (loop-accumulated scalar cells in the pre-block-4 form) or that write
+  // sub-ranges/scattered cells (slice, gather, set_*, uninstrumented
+  // emitters) call la_zero_needed() instead, which keeps the memset.
+  // Exact by construction in BOTH memset outcomes (with the memset the
+  // first "=" still stores onto zeros).
+  std::set<int64_t> la_zero;  // iadj bases whose cells still need zeroing
+  std::set<int64_t> la_lock;  // bases never convertible (pre-marked)
+  void la_seed_all() {
+    la_zero.clear();
+    la_lock.clear();
+    for (const auto& kv : p.iadj_off) la_zero.insert(kv.second);
+  }
+  std::string la_assign(int slot) {  // "=" on the slot's first write
+    if (fwd_mode) return "+=";
+    if (!is_internal(slot)) return "+=";
+    const auto it = p.iadj_off.find(slot);
+    if (it == p.iadj_off.end()) return "+=";
+    if (la_lock.count(it->second)) return "+=";
+    if (la_zero.erase(it->second) > 0) return "=";
+    return "+=";
+  }
+  // Per-element write into a possibly-vector slot (e.g. a GLM beta column):
+  // only a len-1 slot's single cell can take "="; a vector slot written
+  // element-at-a-time across separate statements keeps zeroed cells.
+  std::string la_assign_elem(int slot, int64_t elem) {
+    if (fwd_mode) return "+=";
+    if (!is_internal(slot)) return "+=";
+    const auto it = p.iadj_off.find(slot);
+    if (it == p.iadj_off.end()) return "+=";
+    if (len(slot) == 1 && elem == 0) return la_assign(slot);
+    la_zero.insert(it->second);
+    la_lock.insert(it->second);
+    return "+=";
+  }
+  void la_zero_needed(int slot) {  // conservative: keep the memset
+    if (fwd_mode) return;
+    if (!is_internal(slot)) return;
+    const auto it = p.iadj_off.find(slot);
+    if (it != p.iadj_off.end()) {
+      la_zero.insert(it->second);
+      la_lock.insert(it->second);
+    }
+  }
+  bool la_must_zero() const { return !la_zero.empty(); }
 };
 
 // ---------------------------------------------------------------------------
@@ -763,16 +815,19 @@ void emit_constrain_lower_bwd(Emitter& em, const stanli::Op& op, int oi) {
   em.emit("  const double j = " + (j2.empty() ? "0.0" : j2 + " + 0.0") + ";");
   if (!ax.empty()) {
     em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
-    em.emit("    " + ax + " += " + em.out_adj(op.out, "i") + " * " + e("i") +
-            " + j;");
+    em.emit("    " + ax + " " + em.la_assign(x) + " " + em.out_adj(op.out, "i") +
+            " * " + e("i") + " + j;");
   }
   if (!alb.empty()) {
     if (lb_varies) {
       em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
-      em.emit("    " + alb + " += " + em.out_adj(op.out, "i") + ";");
+      em.emit("    " + alb + " " + em.la_assign(lb) + " " +
+              em.out_adj(op.out, "i") + ";");
     } else {
-      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
-      em.emit("    " + alb + " += " + em.out_adj(op.out, "i") + ";");
+      em.emit("  { double s = 0.0;");
+      em.emit("    for (int i = 0; i < " + std::to_string(n) +
+              "; i++) s += " + em.out_adj(op.out, "i") + ";");
+      em.emit("    " + alb + " " + em.la_assign(lb) + " s; }");
     }
   }
   em.emit("}");
@@ -791,18 +846,69 @@ void emit_fma(Emitter& em, const stanli::Op& op) {
 
 void emit_fma_bwd(Emitter& em, const stanli::Op& op) {
   const int64_t n = em.len(op.out);
-  const std::string d = n == 1 ? em.out_adj(op.out, "0")
-                               : em.out_adj(op.out, "i");
   em.emit("{ /* FMA bwd */");
   for (int k = 0; k < 3; ++k) {
     if (!em.arg_has_cell(op, k)) continue;
-    const std::string idx = em.len(op.in[k]) == 1 ? "0" : "i";
-    em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
-    if (k < 2)
-      em.emit("    " + em.aref_adj(op.in[k], idx) + " += " + d + " * " +
-              em.vref(op.in[1 - k], "i") + ";");
-    else
-      em.emit("    " + em.aref_adj(op.in[k], idx) + " += " + d + ";");
+    const int s = op.in[k];
+    const std::string idx = em.len(s) == 1 ? "0" : "i";
+    if (em.len(s) > 1) {
+      // Elementwise full-range write (each cell exactly once): the first
+      // write stores (F-25 la conversion); auto-vectorizes as before.
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      const std::string d = n == 1 ? em.out_adj(op.out, "0")
+                                   : em.out_adj(op.out, "i");
+      if (k < 2)
+        em.emit("    " + em.aref_adj(s, "i") + " " + em.la_assign(s) + " " +
+                d + " * " + em.vref(op.in[1 - k], "i") + ";");
+      else
+        em.emit("    " + em.aref_adj(s, "i") + " " + em.la_assign(s) + " " +
+                d + ";");
+      continue;
+    }
+    if (n >= 32) {
+      // F-25: block-of-4 scalar-cell reduction — the GLM-bwd dot shape
+      // (per-element products identical; the 4 lane sums combine
+      // ((s0+s1)+s2)+s3; scalar tail keeps the old order). The final
+      // combine writes the cell once, so the first write can store.
+      em.emit("  { double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; int i = 0;");
+      em.emit("    for (; i + 3 < " + std::to_string(n) + "; i += 4) {");
+      for (int j = 0; j < 4; ++j) {
+        const std::string dj =
+            n == 1 ? em.out_adj(op.out, "0") : em.out_adj(op.out, "i+" + std::to_string(j));
+        if (k < 2)
+          em.emit("      s" + std::to_string(j) + " += " + dj + " * " +
+                  em.vref(op.in[1 - k], "i+" + std::to_string(j)) + ";");
+        else
+          em.emit("      s" + std::to_string(j) + " += " + dj + ";");
+      }
+      em.emit("    }");
+      em.emit("    " + em.aref_adj(s, "0") + " " + em.la_assign(s) +
+              " ((s0 + s1) + s2) + s3;");
+      {
+        const std::string dj = n == 1 ? em.out_adj(op.out, "0")
+                                      : em.out_adj(op.out, "i");
+        if (k < 2)
+          em.emit("    for (; i < " + std::to_string(n) + "; i++) " +
+                  em.aref_adj(s, "0") + " += " + dj + " * " +
+                  em.vref(op.in[1 - k], "i") + ";");
+        else
+          em.emit("    for (; i < " + std::to_string(n) + "; i++) " +
+                  em.aref_adj(s, "0") + " += " + dj + ";");
+      }
+      em.emit("  }");
+    } else {
+      // Old form: the loop writes the scalar cell n times — the cell
+      // must start at zero (or hold a prior first write).
+      em.la_zero_needed(s);
+      em.emit("  for (int i = 0; i < " + std::to_string(n) + "; i++)");
+      const std::string d = n == 1 ? em.out_adj(op.out, "0")
+                                   : em.out_adj(op.out, "i");
+      if (k < 2)
+        em.emit("    " + em.aref_adj(s, idx) + " += " + d + " * " +
+                em.vref(op.in[1 - k], "i") + ";");
+      else
+        em.emit("    " + em.aref_adj(s, idx) + " += " + d + ";");
+    }
   }
   em.emit("}");
 }
@@ -871,7 +977,7 @@ void emit_add_n_bwd(Emitter& em, const stanli::Op& op) {
   em.emit("  const double d = " + dcell + " + 0.0;");
   for (int k = 0; k < op.n_in; ++k) {
     const std::string a = em.aref_adj(op.in[k], "0");
-    if (!a.empty()) em.emit("  " + a + " += d;");
+    if (!a.empty()) em.emit("  " + a + " " + em.la_assign(op.in[k]) + " d;");
   }
   em.emit("}");
 }
@@ -906,7 +1012,8 @@ void emit_index_bwd(Emitter& em, const stanli::Op& op) {
   const std::string a = em.aref_adj(op.in[0], std::to_string(op.idata[0]));
   if (a.empty()) return;
   em.emit("{ /* INDEX bwd */");
-  em.emit("  " + a + " += " + em.out_adj(op.out, "0") + ";");
+  em.emit("  " + a + " " + em.la_assign(op.in[0]) + " " +
+          em.out_adj(op.out, "0") + ";");
   em.emit("}");
 }
 void emit_gather(Emitter& em, const stanli::Op& op, int oi,
@@ -1035,11 +1142,12 @@ void emit_density_bwd(Emitter& em, const stanli::Op& op, int oi, int nargs) {
     const int s = op.in[k];
     const std::string pt = "p" + std::to_string(oi) + "_" + std::to_string(k);
     if (em.len(s) == 1)
-      em.emit("  " + em.aref_adj(s, "0") + " += d * " + em.temp(pt) + ";");
+      em.emit("  " + em.aref_adj(s, "0") + " " + em.la_assign(s) + " d * " +
+              em.temp(pt) + ";");
     else
       em.emit("  for (int i = 0; i < " + std::to_string(em.len(s)) +
-              "; i++) " + em.aref_adj(s, "i") + " += d * " + em.temp(pt, "i") +
-              ";");
+              "; i++) " + em.aref_adj(s, "i") + " " + em.la_assign(s) +
+              " d * " + em.temp(pt, "i") + ";");
   }
   em.emit("}");
 }
@@ -1064,30 +1172,91 @@ void emit_normal_lpdf(Emitter& em, const stanli::Op& op, int oi) {
   const std::string p0 = "p" + std::to_string(oi) + "_0";
   const std::string p1 = "p" + std::to_string(oi) + "_1";
   const std::string p2 = "p" + std::to_string(oi) + "_2";
+  // F-25: wide scalar-sigma loops ride the F-7 multi-pass shape (the
+  // bernoulli/G emitter pattern): pass A = elementwise y_scaled (+ vector
+  // partials; auto-vectorizes), pass B = pure block-of-4 reductions over
+  // the pass-A vector (few live values -> 4-wide SLP, the GLM-bwd shape).
+  // Per-element arithmetic identical; only reduction structure
+  // reassociates (lane sums combine ((s0+s1)+s2)+s3) - 1e-9 gate
+  // arbitrates. The y_scaled vector is a block-local array: fwd-only, so
+  // no S spill and no scratch growth. Non-scalar sigma / short loops keep
+  // the original single-loop form.
+  const bool lane4 = d.N >= 32 && em.len(op.in[2]) == 1;
   em.emit("{ /* op " + std::to_string(oi) + " NORMAL_LPDF */");
   zero_scalar_partials(em, op, oi, 3);
   em.emit("  double acc = 0.0;");
-  em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
-  em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
-  em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
-          em.vref(op.in[1], "i") + ") * isig;");
-  em.emit("    acc += ys * ys;");
-  em.emit("    const double sd = isig * ys;");
-  if (a0) {
-    if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= sd;");
-    else em.emit("    " + em.temp(p0, "i") + " = -sd;");
+  if (lane4) {
+    const std::string w = "w" + std::to_string(oi);
+    const std::string ns = std::to_string(d.N);
+    em.emit("  double " + w + "[" + ns + "];");
+    em.emit("  const double isigc = 1.0 / " + em.vref(op.in[2], "0") + ";");
+    em.emit("  for (int i = 0; i < " + ns + "; i++) {");
+    em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
+            em.vref(op.in[1], "i") + ") * isigc;");
+    em.emit("    " + w + "[i] = ys;");
+    if (a0 && em.len(op.in[0]) > 1)
+      em.emit("    " + em.temp(p0, "i") + " = -isigc * ys;");
+    if (a1 && em.len(op.in[1]) > 1)
+      em.emit("    " + em.temp(p1, "i") + " = isigc * ys;");
+    em.emit("  }");
+    em.emit("  double a0l = 0.0, a1l = 0.0, a2l = 0.0, a3l = 0.0; int i = 0;");
+    if (a2)
+      em.emit("  double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;");
+    if (a0 && em.len(op.in[0]) == 1)
+      em.emit("  double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;");
+    if (a1 && em.len(op.in[1]) == 1)
+      em.emit("  double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;");
+    em.emit("  for (; i + 3 < " + ns + "; i += 4) {");
+    for (int j = 0; j < 4; ++j) {
+      const std::string k = std::to_string(j);
+      const std::string wj = w + "[i+" + k + "]";
+      em.emit("    a" + k + "l += " + wj + " * " + wj + ";");
+      if (a2) em.emit("    g" + k + " += isigc * (" + wj + " * " + wj +
+                      ") - isigc;");
+      if (a0 && em.len(op.in[0]) == 1)
+        em.emit("    q" + k + " -= isigc * " + wj + ";");
+      if (a1 && em.len(op.in[1]) == 1)
+        em.emit("    r" + k + " += isigc * " + wj + ";");
+    }
+    em.emit("  }");
+    em.emit("  acc = ((a0l + a1l) + a2l) + a3l;");
+    if (a2) em.emit("  " + em.temp(p2) + " += ((g0 + g1) + g2) + g3;");
+    if (a0 && em.len(op.in[0]) == 1)
+      em.emit("  " + em.temp(p0) + " -= ((q0 + q1) + q2) + q3;");
+    if (a1 && em.len(op.in[1]) == 1)
+      em.emit("  " + em.temp(p1) + " += ((r0 + r1) + r2) + r3;");
+    em.emit("  for (; i < " + ns + "; i++) {");
+    em.emit("    acc += " + w + "[i] * " + w + "[i];");
+    if (a2) em.emit("    " + em.temp(p2) + " += isigc * (" + w + "[i] * " +
+                    w + "[i]) - isigc;");
+    if (a0 && em.len(op.in[0]) == 1)
+      em.emit("    " + em.temp(p0) + " -= isigc * " + w + "[i];");
+    if (a1 && em.len(op.in[1]) == 1)
+      em.emit("    " + em.temp(p1) + " += isigc * " + w + "[i];");
+    em.emit("  }");
+  } else {
+    em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+    em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
+    em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
+            em.vref(op.in[1], "i") + ") * isig;");
+    em.emit("    acc += ys * ys;");
+    em.emit("    const double sd = isig * ys;");
+    if (a0) {
+      if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= sd;");
+      else em.emit("    " + em.temp(p0, "i") + " = -sd;");
+    }
+    if (a1) {
+      if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += sd;");
+      else em.emit("    " + em.temp(p1, "i") + " = sd;");
+    }
+    if (a2) {
+      if (em.len(op.in[2]) == 1)
+        em.emit("    " + em.temp(p2) + " += isig * (ys * ys) - isig;");
+      else
+        em.emit("    " + em.temp(p2, "i") + " = isig * (ys * ys) - isig;");
+    }
+    em.emit("  }");
   }
-  if (a1) {
-    if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += sd;");
-    else em.emit("    " + em.temp(p1, "i") + " = sd;");
-  }
-  if (a2) {
-    if (em.len(op.in[2]) == 1)
-      em.emit("    " + em.temp(p2) + " += isig * (ys * ys) - isig;");
-    else
-      em.emit("    " + em.temp(p2, "i") + " = isig * (ys * ys) - isig;");
-  }
-  em.emit("  }");
   em.emit("  double lp = -0.5 * acc;");
   if (!d.propto)
     em.emit("  lp += NEG_LOG_SQRT_TWO_PI * (double)" + std::to_string(d.N) +
@@ -1326,7 +1495,8 @@ void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
           "[n] = isig * " + ys("n") + ";");
   if (ay) {
     em.emit("  for (int n = 0; n < " + std::to_string(N) + "; n++)");
-    em.emit("    " + em.aref_adj(y, "n") + " += d * (-" + t + "[n]);");
+    em.emit("    " + em.aref_adj(y, "n") + " " + em.la_assign(y) +
+            " d * (-" + t + "[n]);");
   }
   if (aa) {
     if (N >= 32) {
@@ -1334,14 +1504,16 @@ void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
       em.emit("    for (; n + 3 < " + std::to_string(N) + "; n += 4) {");
       em.emit("      s0 += " + t + "[n]; s1 += " + t + "[n+1]; s2 += " + t +
               "[n+2]; s3 += " + t + "[n+3]; }");
-      em.emit("    " + em.aref_adj(al, "0") + " += d * (((s0 + s1) + s2) + s3);");
+      em.emit("    " + em.aref_adj(al, "0") + " " + em.la_assign(al) +
+              " d * (((s0 + s1) + s2) + s3);");
       em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
               em.aref_adj(al, "0") + " += d * " + t + "[n]; }");
     } else {
       em.emit("  { double s = 0.0;");
       em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++) s += " +
               t + "[n];");
-      em.emit("    " + em.aref_adj(al, "0") + " += d * s; }");
+      em.emit("    " + em.aref_adj(al, "0") + " " + em.la_assign(al) +
+              " d * s; }");
     }
   }
   if (ab) {
@@ -1355,8 +1527,9 @@ void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
         em.emit("      s1 += " + t + "[n+1] * xc[n+1];");
         em.emit("      s2 += " + t + "[n+2] * xc[n+2];");
         em.emit("      s3 += " + t + "[n+3] * xc[n+3]; }");
-        em.emit("    " + em.aref_adj(be, std::to_string(c)) +
-                " += d * (((s0 + s1) + s2) + s3);");
+        em.emit("    " + em.aref_adj(be, std::to_string(c)) + " " +
+                em.la_assign_elem(be, c) +
+                " d * (((s0 + s1) + s2) + s3);");
         em.emit("    for (; n < " + std::to_string(N) + "; n++) " +
                 em.aref_adj(be, std::to_string(c)) + " += d * (" + t +
                 "[n] * xc[n]); }");
@@ -1364,13 +1537,14 @@ void emit_normal_id_glm_bwd(Emitter& em, const stanli::Op& op, int oi) {
         em.emit("    double acc = 0.0;");
         em.emit("    for (int n = 0; n < " + std::to_string(N) + "; n++)");
         em.emit("      acc += " + t + "[n] * xc[n];");
-        em.emit("    " + em.aref_adj(be, std::to_string(c)) + " += d * acc; }");
+        em.emit("    " + em.aref_adj(be, std::to_string(c)) + " " +
+                em.la_assign_elem(be, c) + " d * acc; }");
       }
     }
   }
   if (as) {
-    em.emit("  " + em.aref_adj(sg, "0") + " += d * ((" + qs + " - (double)" +
-            std::to_string(N) + ") * isig);");
+    em.emit("  " + em.aref_adj(sg, "0") + " " + em.la_assign(sg) +
+            " d * ((" + qs + " - (double)" + std::to_string(N) + ") * isig);");
   }
   em.emit("}");
 }
@@ -2618,6 +2792,27 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
 
   // ---- backward ----
   em.fwd_mode = false;
+  // F-25: seed every internal-adjoint slot as needing zeroed cells; the
+  // instrumented bwd emitters below convert their slot's FIRST write to a
+  // plain store ("="), which erases the slot from la_zero. Ops whose bwd
+  // emitter is NOT instrumented (or fused into another op's bwd) pre-mark
+  // their inputs keep-zero so no later-converted first write can wipe an
+  // earlier unconverted accumulation; if anything keeps zeros the la
+  // memset is emitted and every conversion stays exact (stores onto 0).
+  em.la_seed_all();
+  for (int oi = p.op_begin; oi < p.op_end; ++oi) {
+    const stanli::Op& op = g.ops[oi];
+    using namespace stanli;
+    const bool instrumented =
+        !p.fused_away.count(oi) &&
+        (op.opcode == OP_CONSTRAIN_LOWER || op.opcode == OP_FMA ||
+         op.opcode == OP_ADD_N || op.opcode == OP_INDEX ||
+         op.opcode == OP_NORMAL_LPDF || op.opcode == OP_CAUCHY_LPDF ||
+         op.opcode == OP_STUDENT_T_LPDF || op.opcode == OP_EXPONENTIAL_LPDF ||
+         op.opcode == OP_BERNOULLI_LPMF || op.opcode == OP_NORMAL_ID_GLM_LPDF);
+    if (!instrumented)
+      for (int k = 0; k < op.n_in; ++k) em.la_zero_needed(op.in[k]);
+  }
   for (int oi = p.op_end; oi-- > p.op_begin;) {
     if (p.fused_away.count(oi)) continue;  // emitted inside the fused bwd
     const stanli::Op& op = g.ops[oi];
@@ -2674,10 +2869,12 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
     out += fwd_decls;
     out += fwd_body + "}\n\n";
     out += "void " + fname + "_bwd(double* restrict arena, double* restrict adj, double* restrict S) {\n";
-    if (p.iadj_len > 0)
-      out += "  double la[" + std::to_string(p.iadj_len) +
-             "]; memset(la, 0, sizeof(double) * " + std::to_string(p.iadj_len) +
-             ");\n";
+    if (p.iadj_len > 0) {
+      out += "  double la[" + std::to_string(p.iadj_len) + "];\n";
+      if (em.la_must_zero())
+        out += "  memset(la, 0, sizeof(double) * " +
+               std::to_string(p.iadj_len) + ");\n";
+    }
     out += bwd_body + "}\n";
   } else {
     // F-4b: the whole graph in ONE call — forward sweep, adjoint memset +
@@ -2697,7 +2894,8 @@ std::string emit_region_c(const stanli::Graph& g, const Layout& L,
     out += fwd_body;
     out += "  *logp_out = res;\n";
     out += "  memset(ga, 0, sizeof ga);\n";
-    if (p.iadj_len > 0) out += "  memset(la, 0, sizeof la);\n";
+    if (p.iadj_len > 0 && em.la_must_zero())
+      out += "  memset(la, 0, sizeof la);\n";
     out += bwd_body;
     out += "  memcpy(grad_out, ga, sizeof ga);\n";
     out += "}\n";
@@ -2945,7 +3143,13 @@ int main(int argc, char** argv) {
   }
   stanli::register_fortk_region_kernel();
 
-  const std::string emitter_version = "fortk-t2r-v4";
+  // F-25 (v6, multi-pass): NORMAL_LPDF wide scalar-sigma loops ride the
+  // F-7 multi-pass shape (pass A elementwise y_scaled into a block-local
+  // array, pass B pure block-of-4 reductions); FMA-bwd scalar-cell
+  // reductions block-of-4 (n>=32); bwd la memset elimination via
+  // first-write conversion (converted classes only; anything
+  // uninstrumented keeps the memset and stays exact).
+  const std::string emitter_version = "fortk-t2r-v6";
 
   double t0 = now_s();
   std::string tmir;
