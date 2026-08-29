@@ -4833,8 +4833,8 @@ int main(int argc, char** argv) {
           if (!ferrs[c].empty())
             reject("fit " + std::to_string(i) + " chain failed: " + ferrs[c]);
           if (!lres[c].draws.empty()) sink += lres[c].draws[0][0];
-          if (!dumpdir.empty()) dumped.push_back(std::move(lres[c].draws));
           fit_draws = std::max(fit_draws, lres[c].draws.size());
+          if (!dumpdir.empty()) dumped.push_back(std::move(lres[c].draws));
         }
       } else {
         auto res = stanli::run_nuts_chains(fexecs, fcfg, fnth);
