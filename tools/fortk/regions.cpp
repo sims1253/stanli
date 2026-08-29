@@ -3709,10 +3709,17 @@ inline bool wexit_rz_parse(const std::string& line, WexitRzRec& r, int& iter) {
     return false;
   r.seed = seed;
   r.g1 = g1 != 0;
-  int pn = 0;
-  if (std::sscanf(line.c_str(), " pn=%d pmean=%lf pvar=%lf plag1=%lf", &pn,
-                  &r.pmean, &r.pvar, &r.plag1) == 4)
-    r.pn = pn;
+  // The pilot fields live past the gate-1 fields; sscanf literals match
+  // from position 0, so anchor at the located " pn=" (the phase-2
+  // aggregate read zeros before this fix — found by the 3-chain
+  // phase-2 machinery test).
+  const size_t pp = line.find(" pn=");
+  if (pp != std::string::npos) {
+    int pn = 0;
+    if (std::sscanf(line.c_str() + pp, " pn=%d pmean=%lf pvar=%lf plag1=%lf",
+                    &pn, &r.pmean, &r.pvar, &r.plag1) == 4)
+      r.pn = pn;
+  }
   return true;
 }
 
@@ -4081,11 +4088,27 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
                       wx_mdrift, (int)wx_g1);
         }
         bool exit_decision = false;
-        if (wx_g1) {
-          if (forced) {
-            exit_decision = true;  // calibration bypass, no gates
-          } else if (wx->chains <= 1) {
-            // Single-chain dev mode: split-half R-hat + own lag-1.
+        if (forced) {
+          // Calibration bypass: force the exit but still run + log the
+          // pilot (cloned stream, log-only) so calibration sees the
+          // burst stats at every boundary regardless of the gates.
+          double pm, pv, lag1;
+          const std::vector<double> lp = wexit_pilot(
+              ex, rng, n, inv_m, lean.pt_q(lean.W), wx_eps_exit,
+              cfg.max_depth, wx->pilot_draws, pm, pv, lag1);
+          ++res.wexit_pilots_run;
+          if (wx->chains <= 1)
+            std::printf("WEXIT_PILOT iter=%d forced=1 chains=1 rhat=%.6f "
+                        "lag1=%.6f pmean=%.17g pvar=%.6f decision=1\n",
+                        i + 1, wexit_split_rhat(lp), lag1, pm, pv);
+          else
+            std::printf("WEXIT_PILOT iter=%d forced=1 chains=%d "
+                        "my_lag1=%.6f pmean=%.17g pvar=%.6f decision=1\n",
+                        i + 1, wx->chains, lag1, pm, pv);
+          exit_decision = true;  // calibration bypass, gates skipped
+        } else if (wx->chains <= 1) {
+          // Single-chain dev mode: split-half R-hat + own lag-1.
+          if (wx_g1) {
             double pm, pv, lag1;
             const std::vector<double> lp = wexit_pilot(
                 ex, rng, n, inv_m, lean.pt_q(lean.W), wx_eps_exit,
@@ -4098,56 +4121,70 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
             std::printf("WEXIT_PILOT iter=%d chains=1 rhat=%.6f "
                         "lag1=%.6f pmean=%.17g pvar=%.6f decision=%d\n",
                         i + 1, rh, lag1, pm, pv, (int)exit_decision);
-          } else {
-            // Cross-chain file rendezvous. Phase 1: my gate-1 numbers.
-            WexitRzRec mine;
-            mine.seed = cfg.seed;
-            mine.g1 = wx_g1;
-            mine.eps = wx_eps_exit;
-            mine.sdrift = wx_sdrift;
-            mine.mdrift = wx_mdrift;
-            const std::string bpre = "b" + std::to_string(i + 1) + ".";
-            wexit_rz_write(wx->rz_dir + "/" + bpre + std::to_string(cfg.seed),
-                           wexit_rz_line(mine, i + 1, false));
-            std::vector<WexitRzRec> recs;
-            bool quorum = wexit_rz_wait(wx->rz_dir, bpre, wx->chains,
-                                        wx->timeout_s, recs);
-            bool all_g1 = quorum;
+          }
+        } else if (wx_eligible) {
+          // Cross-chain file rendezvous (eligible sites only). EVERY
+          // eligible chain publishes its gate-1 result (pass OR fail) —
+          // the all-chains conjunction is evaluated over the published
+          // records. A locally-FAILING chain already determines the
+          // global hold, so it publishes and CONTINUES without waiting
+          // (zero sync cost wherever the gates hold, the observed
+          // campaign reality); only a locally-PASSING chain waits for
+          // the full set. (The first version wrote only on a local
+          // pass — a passing chain then blocked the full 300 s timeout
+          // for failing peers that never published, found in the
+          // campaign; the second waited unconditionally, paying the
+          // peer-startup skew on every cell. This is the fix.)
+          WexitRzRec mine;
+          mine.seed = cfg.seed;
+          mine.g1 = wx_g1;
+          mine.eps = wx_eps_exit;
+          mine.sdrift = wx_sdrift;
+          mine.mdrift = wx_mdrift;
+          const std::string bpre = "b" + std::to_string(i + 1) + ".";
+          wexit_rz_write(wx->rz_dir + "/" + bpre + std::to_string(cfg.seed),
+                         wexit_rz_line(mine, i + 1, false));
+          std::vector<WexitRzRec> recs;
+          bool all_g1 = false;
+          if (wx_g1) {
+            const bool quorum = wexit_rz_wait(wx->rz_dir, bpre, wx->chains,
+                                              wx->timeout_s, recs);
+            all_g1 = quorum;
             if (quorum)
               for (const auto& r : recs) all_g1 = all_g1 && r.g1;
             if (!quorum)
               std::printf("WEXIT_RZ_TIMEOUT iter=%d phase=1\n", i + 1);
-            if (all_g1) {
-              // Phase 2: my 50-draw pilot on the CLONED stream.
-              double pm, pv, lag1;
-              wexit_pilot(ex, rng, n, inv_m, lean.pt_q(lean.W),
-                          wx_eps_exit, cfg.max_depth, wx->pilot_draws, pm,
-                          pv, lag1);
-              ++res.wexit_pilots_run;
-              mine.pn = wx->pilot_draws;
-              mine.pmean = pm;
-              mine.pvar = pv;
-              mine.plag1 = lag1;
-              const std::string ppre = "p" + std::to_string(i + 1) + ".";
-              wexit_rz_write(
-                  wx->rz_dir + "/" + ppre + std::to_string(cfg.seed),
-                  wexit_rz_line(mine, i + 1, true));
-              quorum = wexit_rz_wait(wx->rz_dir, ppre, wx->chains,
-                                     wx->timeout_s, recs);
-              if (!quorum) {
-                std::printf("WEXIT_RZ_TIMEOUT iter=%d phase=2\n", i + 1);
-              } else {
-                const double rh = wexit_rhat(recs);
-                const double mlag1 = wexit_mean_lag1(recs);
-                exit_decision = rh < wx->rhat_tol && mlag1 < wx->lag1_tol;
-                res.wexit_rhat = rh;
-                res.wexit_lag1 = mlag1;
-                std::printf("WEXIT_PILOT iter=%d chains=%d rhat=%.6f "
-                            "lag1=%.6f my_lag1=%.6f pmean=%.17g pvar=%.6f "
-                            "decision=%d\n",
-                            i + 1, wx->chains, rh, mlag1, lag1, pm, pv,
-                            (int)exit_decision);
-              }
+          }
+          if (all_g1) {
+            // Phase 2: my 50-draw pilot on the CLONED stream.
+            double pm, pv, lag1;
+            wexit_pilot(ex, rng, n, inv_m, lean.pt_q(lean.W),
+                        wx_eps_exit, cfg.max_depth, wx->pilot_draws, pm,
+                        pv, lag1);
+            ++res.wexit_pilots_run;
+            mine.pn = wx->pilot_draws;
+            mine.pmean = pm;
+            mine.pvar = pv;
+            mine.plag1 = lag1;
+            const std::string ppre = "p" + std::to_string(i + 1) + ".";
+            wexit_rz_write(
+                wx->rz_dir + "/" + ppre + std::to_string(cfg.seed),
+                wexit_rz_line(mine, i + 1, true));
+            const bool quorum2 = wexit_rz_wait(wx->rz_dir, ppre, wx->chains,
+                                               wx->timeout_s, recs);
+            if (!quorum2) {
+              std::printf("WEXIT_RZ_TIMEOUT iter=%d phase=2\n", i + 1);
+            } else {
+              const double rh = wexit_rhat(recs);
+              const double mlag1 = wexit_mean_lag1(recs);
+              exit_decision = rh < wx->rhat_tol && mlag1 < wx->lag1_tol;
+              res.wexit_rhat = rh;
+              res.wexit_lag1 = mlag1;
+              std::printf("WEXIT_PILOT iter=%d chains=%d rhat=%.6f "
+                          "lag1=%.6f my_lag1=%.6f pmean=%.17g pvar=%.6f "
+                          "decision=%d\n",
+                          i + 1, wx->chains, rh, mlag1, lag1, pm, pv,
+                          (int)exit_decision);
             }
           }
         }
