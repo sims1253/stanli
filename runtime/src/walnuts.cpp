@@ -12,6 +12,7 @@
 #include <walnutpie/walnuts.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -201,6 +202,8 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
           .step_learn_rate_decay(cfg.step_learn_rate_decay)
           .step_accept_rate_target(cfg.step_accept_rate_target)
           .step_freeze_multiplier(cfg.step_freeze_multiplier)
+          .adaptive_step_multiplier(cfg.step_mult_auto)
+          .mass_mean_shrink(cfg.mass_mean_shrink)
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
@@ -210,6 +213,16 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   // floor, and fires on_warmup_complete; the draws it produces are the
   // Markov chain.
   auto sampler = adaptive.sampler();
+  // F-29 diagnostics (auto mode only): the chosen multiplier and the
+  // discriminator it was chosen from, echoed per chain so campaigns can
+  // tabulate where K landed without re-deriving it.
+  if (cfg.step_mult_auto) {
+    std::printf("W_STEP_AUTO chain_id=%d K=%g late_macro_med=%.1f "
+                "late_macro_mean=%.1f n=%zu frozen=%.9g\n",
+                cfg.chain_id, adaptive.chosen_step_multiplier(),
+                adaptive.late_depth_median(), adaptive.late_depth_mean(),
+                adaptive.late_depth_count(), handler.cur_step);
+  }
   for (int i = 0; i < cfg.samples; ++i) sampler();
 
   return draws;

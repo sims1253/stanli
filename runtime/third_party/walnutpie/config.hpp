@@ -610,6 +610,26 @@ class WarmupConfig {
   double mass_shrink_kappa() const { return mass_shrink_kappa_; }
 
   /**
+   * @brief Return the mean-shrinkage weight for the mass variances.
+   *
+   * Zero disables mean shrinkage (the default). A value L in (0, 1]
+   * shrinks both variance estimates toward their own means at every
+   * estimate, trace-preserving per vector:
+   * ```
+   * var <- (1 - L) var + L mean(var)
+   * ```
+   * the direct analogue of Stan-side late-window shrinkage, applied to
+   * THIS sampler's Fisher-ratio estimator. The recorded F-28 finding
+   * motivates the knob: metric de-noising raises ESS/draw on
+   * draw-poor models, but NUTS pays for isotropy with a 6-32x step
+   * collapse; Walnuts' within-orbit step adaptation is hypothesized
+   * not to derive its frozen step from metric curvature that way.
+   *
+   * @return The mean-shrinkage weight (0 = off).
+   */
+  double mass_mean_shrink() const { return mass_mean_shrink_; }
+
+  /**
    * @brief Return the target number of macro steps.
    *
    * @return The target number of macro steps.
@@ -691,6 +711,24 @@ class WarmupConfig {
   double step_freeze_multiplier() const { return step_freeze_multiplier_; }
 
   /**
+   * @brief Return whether the freeze multiplier is chosen adaptively.
+   *
+   * False (the default) applies the explicit `step_freeze_multiplier`
+   * as-is. True selects K per chain from the warmup's own trajectory
+   * diagnostics (the F-29 pre-stated rule, in
+   * AdaptiveWalnuts::sampler()): the median trajectory length in macro
+   * steps over the final quarter of warmup, M, picks the largest grid
+   * K in {1, 2, 4, 8} whose projected sampling-phase trajectory M/K
+   * stays at or above 2 macro steps -- the minimum a non-degenerate
+   * U-turn trajectory can span. Scaling the frozen macro time by K
+   * divides the trajectory length by K, so projecting below 2 is the
+   * immediate-U-turn regime the F-21 grid exposed on esnc at K=8.
+   *
+   * @return Whether the adaptive multiplier mode is on.
+   */
+  bool adaptive_step_multiplier() const { return adaptive_step_mult_; }
+
+  /**
    * @brief Return the stride for publishing updates for convergence monitoring.
    *
    * @return The stride for publishing updates for convergence monitoring.
@@ -723,6 +761,9 @@ class WarmupConfig {
   double mass_score_clip_k_ = 0.0;
   double mass_var_floor_ = 0.0;
   double mass_shrink_kappa_ = 0.0;
+  // F-29: shrink both variance estimates toward their own means
+  // (0 = off, the original behavior). See the accessor above.
+  double mass_mean_shrink_ = 0.0;
   double max_macro_steps_target_ = 15.0;
   double step_accept_rate_target_ = 0.8;
   double step_learning_rate_ = 0.05;
@@ -733,6 +774,9 @@ class WarmupConfig {
   // F-21: scale applied to Adam's final step when warmup freezes it
   // (1.0 = off, the original as-is behavior). See the accessor above.
   double step_freeze_multiplier_ = 1.0;
+  // F-29: choose that scale per chain from warmup trajectory depths
+  // (false = off, the explicit multiplier applies). See accessor.
+  bool adaptive_step_mult_ = false;
   std::size_t step_batch_stride_ = 1;
   std::size_t publish_stride_ = 5;
   std::size_t yield_period_ = 32;
@@ -870,6 +914,20 @@ class WarmupConfigBuilder {
   }
 
   /**
+   * @brief Set the mean-shrinkage weight for the mass variances
+   * (0 = off, the original behavior).
+   *
+   * @param[in] v The mean-shrinkage weight, in [0, 1].
+   * @return A reference to this builder for chaining.
+   * @throw std::invalid_argument If the weight is not in [0, 1].
+   */
+  WarmupConfigBuilder& mass_mean_shrink(double v) {
+    detail::validate_probability_inclusive(v, "mass_mean_shrink");
+    cfg_.mass_mean_shrink_ = v;
+    return *this;
+  }
+
+  /**
    * @brief Set the target number of macro steps.
    *
    * @param[in] v The target number of macro steps.
@@ -992,6 +1050,19 @@ class WarmupConfigBuilder {
   }
 
   /**
+   * @brief Set the adaptive freeze-multiplier mode (false = off, the
+   * explicit multiplier applies; the original behavior).
+   *
+   * @param[in] v Whether to choose the freeze multiplier per chain
+   * from warmup trajectory diagnostics.
+   * @return A reference to this builder for chaining.
+   */
+  WarmupConfigBuilder& adaptive_step_multiplier(bool v) noexcept {
+    cfg_.adaptive_step_mult_ = v;
+    return *this;
+  }
+
+  /**
    * @brief Set the stride for publishing statistics for convergence
    * monitoring.
    *
@@ -1051,6 +1122,7 @@ inline std::ostream& operator<<(std::ostream& out, const WarmupConfig& cfg) {
       << "  mass_score_clip_k        = " << cfg.mass_score_clip_k() << "\n"
       << "  mass_var_floor           = " << cfg.mass_var_floor() << "\n"
       << "  mass_shrink_kappa        = " << cfg.mass_shrink_kappa() << "\n"
+      << "  mass_mean_shrink         = " << cfg.mass_mean_shrink() << "\n"
       << "  max_macro_steps_target   = " << cfg.max_macro_steps_target() << "\n"
       << "  step_accept_rate_target  = " << cfg.step_accept_rate_target()
       << "\n"
@@ -1060,6 +1132,8 @@ inline std::ostream& operator<<(std::ostream& out, const WarmupConfig& cfg) {
       << "  step_stabilization       = " << cfg.step_stabilization() << "\n"
       << "  step_learn_rate_decay    = " << cfg.step_learn_rate_decay() << "\n"
       << "  step_freeze_multiplier   = " << cfg.step_freeze_multiplier()
+      << "\n"
+      << "  adaptive_step_multiplier = " << cfg.adaptive_step_multiplier()
       << "\n"
       << "  publish_stride           = " << cfg.publish_stride() << "\n"
       << "  yield_period             = " << cfg.yield_period() << "\n";

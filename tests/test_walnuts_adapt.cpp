@@ -266,6 +266,15 @@ int main() {
     // F-21: the freeze multiplier defaults to 1 = off everywhere.
     expect("off == stock freeze multiplier",
            a.step_freeze_multiplier() == b.step_freeze_multiplier());
+    // F-29: the adaptive-multiplier mode and the mean shrinkage
+    // default to off everywhere.
+    expect("off == stock adaptive mult",
+           a.adaptive_step_multiplier() == b.adaptive_step_multiplier());
+    expect("adaptive mult default false",
+           a.adaptive_step_multiplier() == false);
+    expect("off == stock mean shrink",
+           a.mass_mean_shrink() == b.mass_mean_shrink());
+    expect("mean shrink default 0", a.mass_mean_shrink() == 0.0);
     // The wired default must be OFF (upstream's dead 1e-5 value is not
     // silently activated by wiring the knob).
     expect("wired smoothing default 0", a.mass_additive_smoothing() == 0.0);
@@ -338,6 +347,128 @@ int main() {
     // Default wiring: the knob is off at every level.
     const walnutpie::WarmupConfig stock = stock_cfg(1000);
     expect("mult default 1.0", stock.step_freeze_multiplier() == 1.0);
+  }
+
+  // ---- 11. F-29 mean shrinkage: off is stock, on flattens ---------
+  // An anisotropic Gaussian stream (sd 1 and 10): the stock estimator
+  // recovers inv_mass ~ {1, 100}; shrinkage toward the mean must (i)
+  // leave the L=0 estimate BITWISE stock, (ii) compress the
+  // max/min anisotropy monotonically in L, (iii) stay finite.
+  {
+    const auto run = [](double shrink) {
+      const auto cfg = WarmupConfigBuilder{}
+                           .min_max_iter(4000, 4000)
+                           .mass_mean_shrink(shrink)
+                           .build();
+      Eigen::VectorXd q = Eigen::VectorXd::Zero(2);
+      walnutpie::InitChainConfig init(1.0, q, Eigen::VectorXd::Ones(2));
+      walnutpie::detail::MassEstimator est(cfg, init);
+      std::mt19937_64 rng(20260826);
+      std::normal_distribution<double> n1(0.0, 1.0), n10(0.0, 10.0);
+      Eigen::VectorXd theta(2), grad(2);
+      for (int i = 0; i < 4000; ++i) {
+        theta[0] = n1(rng);
+        theta[1] = n10(rng);
+        grad[0] = -theta[0];
+        grad[1] = -theta[1] / 100.0;
+        est.observe(theta, grad, (std::size_t)i);
+      }
+      return est.inv_mass_estimate();
+    };
+    const Eigen::VectorXd e0 = run(0.0);
+    const Eigen::VectorXd e0b = run(0.0);
+    const Eigen::VectorXd e3 = run(0.3);
+    const Eigen::VectorXd e6 = run(0.6);
+    expect("shrink: L=0 bitwise stock", e0 == e0b);
+    expect_near("shrink: stock recovers anisotropy", e0[1] / e0[0], 100.0,
+                0.35);
+    const double r0 = e0[1] / e0[0], r3 = e3[1] / e3[0],
+                 r6 = e6[1] / e6[0];
+    expect("shrink: anisotropy compresses at L=0.3", r3 < 0.5 * r0);
+    expect("shrink: compresses monotonically", r6 < r3);
+    expect("shrink: finite", e3.array().allFinite() &&
+                                 (e3.array() > 0).all());
+  }
+
+  // ---- 12. F-29 adaptive multiplier: warmup untouched, rule holds --
+  // (i) auto mode leaves the warmup draw sequence bit-identical (pure
+  // observation, no feedback); (ii) the chosen K is exactly the
+  // pre-stated rule applied to the late-window median (largest grid K
+  // in {1,2,4,8} with M/K >= 2); (iii) the frozen macro time is
+  // exactly K x the stock one.
+  {
+    struct GaussLogpGrad {
+      void operator()(const Eigen::VectorXd& x, double& lp,
+                      Eigen::VectorXd& grad) const {
+        lp = -0.5 * x.squaredNorm();
+        grad = -x;
+      }
+    };
+    struct Recorder {
+      std::vector<double> warm_draws;
+      double complete_step = -1.0;
+      void on_warmup(const Eigen::VectorXd& q, double, double,
+                     const Eigen::VectorXd&) {
+        warm_draws.push_back(q[0]);
+      }
+      void on_warmup_complete(double step, const Eigen::VectorXd&) {
+        complete_step = step;
+      }
+      void on_sample(const Eigen::VectorXd&, double) {}
+      void on_logp_exception(const Eigen::VectorXd&,
+                             const std::exception&) noexcept {}
+    };
+    const int WARM = 300;
+    const auto run = [](bool adaptive, Recorder& rec) {
+      std::mt19937_64 rng(20260826);
+      const Eigen::VectorXd q0 = Eigen::VectorXd::Zero(2);
+      const walnutpie::InitChainConfig init(1.0, q0,
+                                            Eigen::VectorXd::Ones(2));
+      const walnutpie::SamplingConfig samp =
+          walnutpie::SamplingConfigBuilder{}
+              .min_max_iter(50, 50)
+              .max_trajectory_doublings(6)
+              .build();
+      const walnutpie::WarmupConfig warm =
+          WarmupConfigBuilder{}
+              .min_max_iter(300, 300)
+              .step_batch_stride(10)
+              .adaptive_step_multiplier(adaptive)
+              .build();
+      walnutpie::AdaptiveWalnuts<GaussLogpGrad, std::mt19937_64, Recorder>
+          adaptive_sampler(rng, rec, GaussLogpGrad{}, init, warm, samp);
+      for (int i = 0; i < 300; ++i) adaptive_sampler();
+      auto sampler = adaptive_sampler.sampler();
+      for (int i = 0; i < 50; ++i) sampler();
+      struct Out { double macro, k, med, mean; std::size_t n; };
+      return Out{sampler.macro_time(), adaptive_sampler.chosen_step_multiplier(),
+                 adaptive_sampler.late_depth_median(),
+                 adaptive_sampler.late_depth_mean(),
+                 adaptive_sampler.late_depth_count()};
+    };
+    Recorder r_off, r_auto;
+    const auto off = run(false, r_off);
+    const auto on = run(true, r_auto);
+    expect("auto: warmup untouched (draws identical)",
+           r_off.warm_draws == r_auto.warm_draws);
+    // The rule itself: K = min(8, max(1, 2^floor(log2(M/2)))), M >= 4.
+    double want_k = 1.0;
+    if (on.med >= 4.0) {
+      want_k = std::min(8.0, std::exp2(std::floor(std::log2(on.med / 2.0))));
+    }
+    expect("auto: late window is the final quarter",
+           on.n == WARM - (WARM - WARM / 4));
+    expect("auto: K equals the pre-stated rule", on.k == want_k);
+    expect("auto: K on the grid {1,2,4,8}",
+           on.k == 1.0 || on.k == 2.0 || on.k == 4.0 || on.k == 8.0);
+    expect("auto: frozen macro time scales by chosen K",
+           on.macro == on.k * off.macro);
+    expect("auto: reported complete step is scaled",
+           r_auto.complete_step == on.k * r_off.complete_step);
+    // Off-mode hygiene: no depths recorded, discriminator inert.
+    expect("auto off: no depths recorded", off.n == 0);
+    expect("auto off: discriminator inert", off.med == 0.0);
+    expect("auto off: chosen K stays 1", off.k == 1.0);
   }
 
   if (failures) {

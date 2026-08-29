@@ -2863,7 +2863,8 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N] "
                  "[--w-chop W] [--w-clip-k K] [--w-var-floor F] "
                  "[--w-shrink-kappa K] [--w-smooth S] [--w-batch N] "
-                 "[--w-decay D] [--w-accept A] [--w-step-mult K]] "
+                 "[--w-decay D] [--w-accept A] [--w-step-mult K|auto] "
+                 "[--w-shrink L]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
                  "[--profile] [--inspect] [--skip-cache]\n");
@@ -2903,6 +2904,10 @@ int main(int argc, char** argv) {
   double w_decay = 0.5, w_accept = 0.8;
   // F-21 (pre-registered): frozen-step multiplier (1.0 = off, stock).
   double w_step_mult = 1.0;
+  // F-29 (pre-registered): adaptive freeze multiplier ("auto") and the
+  // MassEstimator mean-shrinkage weight (0 = off, stock).
+  bool w_step_auto = false;
+  double w_mass_shrink = 0.0;
   for (int i = 4; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -2955,7 +2960,24 @@ int main(int argc, char** argv) {
     else if (a == "--w-batch" && i + 1 < argc) w_batch = std::stoi(argv[++i]);
     else if (a == "--w-decay" && i + 1 < argc) w_decay = std::stod(argv[++i]);
     else if (a == "--w-accept" && i + 1 < argc) w_accept = std::stod(argv[++i]);
-    else if (a == "--w-step-mult" && i + 1 < argc) w_step_mult = std::stod(argv[++i]);
+    else if (a == "--w-step-mult" && i + 1 < argc) {
+      // F-29: "auto" selects the per-chain adaptive rule; anything
+      // else is the explicit F-21 multiplier.
+      if (std::string(argv[i + 1]) == "auto") {
+        w_step_auto = true;
+        ++i;
+      } else {
+        w_step_mult = std::stod(argv[++i]);
+        if (!(w_step_mult > 0.0)) reject("--w-step-mult must be > 0 or auto");
+      }
+    }
+    // F-29 (pre-registered): MassEstimator mean shrinkage, trace-
+    // preserving, 0 = off (stock arithmetic untouched).
+    else if (a == "--w-shrink" && i + 1 < argc) {
+      w_mass_shrink = std::stod(argv[++i]);
+      if (!(w_mass_shrink >= 0.0 && w_mass_shrink <= 1.0))
+        reject("--w-shrink must be in [0,1]");
+    }
     else reject("unknown arg " + a);
   }
   if (name.empty()) {
@@ -3771,6 +3793,8 @@ int main(int argc, char** argv) {
       cfgw.step_learn_rate_decay = w_decay;
       cfgw.step_accept_rate_target = w_accept;
       cfgw.step_freeze_multiplier = w_step_mult;
+      cfgw.step_mult_auto = w_step_auto;
+      cfgw.mass_mean_shrink = w_mass_shrink;
       stanli::SamplerStats stw;
       const double tw0 = now_s();
       auto dw = stanli::run_walnuts(ex1, cfgw, &stw);
@@ -3780,14 +3804,17 @@ int main(int argc, char** argv) {
       std::printf("SAMPLE sampler=walnuts seed=%u warmup=%d samples=%d "
                   "draws=%zu divergences=%d(n/a-NaN)\n",
                   cfgw.seed, sample_w, sample_s, dw.size(), divw);
+      const std::string sm_str =
+          w_step_auto ? "auto"
+                      : std::to_string(cfgw.step_freeze_multiplier);
       std::printf("SAMPLE_W_ADAPT walnuts chop=%d clip_k=%g var_floor=%g "
                   "shrink_kappa=%g smooth=%g batch=%d decay=%g accept=%g "
-                  "step_mult=%g\n",
+                  "step_mult=%s mean_shrink=%g\n",
                   cfgw.mass_window, cfgw.mass_score_clip_k,
                   cfgw.mass_var_floor, cfgw.mass_shrink_kappa,
                   cfgw.mass_additive_smoothing, cfgw.step_batch_stride,
                   cfgw.step_learn_rate_decay, cfgw.step_accept_rate_target,
-                  cfgw.step_freeze_multiplier);
+                  sm_str.c_str(), cfgw.mass_mean_shrink);
       std::printf("SAMPLE_WALL sampler=walnuts seed=%u chain_id=%d "
                   "exec1_s=%.6f exec0_s=nan\n",
                   cfgw.seed, cfgw.chain_id, tw1);
@@ -3818,6 +3845,13 @@ int main(int argc, char** argv) {
                   ? ",f21(step_mult=" + std::to_string(
                                         cfgw.step_freeze_multiplier) +
                         ")"
+                  : "")
+          // F-29 tags, same default-off discipline: appended only when
+          // the respective knob is non-default.
+          << (cfgw.step_mult_auto ? ",f29(step_mult=auto)" : "")
+          << (cfgw.mass_mean_shrink != 0.0
+                  ? ",f29(mean_shrink=" +
+                        std::to_string(cfgw.mass_mean_shrink) + ")"
                   : "")
           << "\n";
         f << "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,"

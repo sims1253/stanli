@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <random>
 #include <utility>
+#include <vector>
 
 #include <Eigen/Dense>
 
@@ -176,6 +178,19 @@ class MassEstimator {
       draw_var = ((1 - smooth) * draw_var.array() + smooth).matrix();
       score_var = ((1 - smooth) * score_var.array() + smooth).matrix();
     }
+    // Mean shrinkage (F-29): shrink both variance estimates toward
+    // their own means, trace-preserving per vector -- the Stan-side
+    // late-window shrinkage formula applied to this estimator. L = 0
+    // (the default) skips the block so stock arithmetic is untouched.
+    const double shrink = warmup_cfg_.mass_mean_shrink();
+    if (shrink > 0) {
+      draw_var = ((1 - shrink) * draw_var.array() +
+                  shrink * draw_var.mean())
+                     .matrix();
+      score_var = ((1 - shrink) * score_var.array() +
+                   shrink * score_var.mean())
+                      .matrix();
+    }
     return (draw_var.array() / score_var.array()).sqrt().matrix();
   }
 
@@ -313,7 +328,18 @@ class AdaptiveWalnuts {
               warmup_cfg.step_batch_stride()),
         mass_estimator_(warmup_cfg, init_chain_cfg),
         min_micro_estimator_(warmup_cfg.max_macro_steps_target(),
-                             sampling_cfg.min_micro_steps()) {}
+                             sampling_cfg.min_micro_steps()) {
+    // F-29: the late-warmup window for the adaptive freeze multiplier:
+    // the final quarter of warmup (floor(max_iter/4) iterations, at
+    // least 1; an empty window, only possible at max_iter < 2, records
+    // nothing and the rule falls back to K = 1).
+    recording_depths_ = warmup_cfg.adaptive_step_multiplier();
+    if (recording_depths_) {
+      const std::size_t n = warmup_cfg.max_iter();
+      late_window_start_ = n - std::max<std::size_t>(1, n / 4);
+      late_depths_.reserve(n / 4 + 1);
+    }
+  }
 
   /**
    * @brief Generate the next state for adaptation and the handler.
@@ -339,6 +365,13 @@ class AdaptiveWalnuts {
                      std::move(theta_), depth, grad_select, logp_select, adam_);
     mass_estimator_.observe(theta_, grad_select, iteration_);
     min_micro_estimator_.observe(1 << depth);
+    // F-29: record the trajectory length in macro steps (2^depth) for
+    // the adaptive freeze multiplier. Pure observation -- nothing here
+    // feeds back into warmup, so auto mode leaves the warmup draw
+    // sequence bit-identical (property-tested).
+    if (recording_depths_ && iteration_ >= late_window_start_) {
+      late_depths_.push_back(std::size_t{1} << depth);
+    }
     handler_.get().on_warmup(theta_, logp_select, step_size(), inv_mass);
     ++iteration_;
   }
@@ -360,12 +393,36 @@ class AdaptiveWalnuts {
    * sampling runs the no-op adapter, so the scaled step sticks. The
    * guard keeps the default path byte-identical (no new arithmetic).
    *
+   * In adaptive mode (`WarmupConfig::adaptive_step_multiplier`, F-29)
+   * the multiplier is chosen per chain instead, by the pre-stated
+   * rule: K = the largest grid value in {1, 2, 4, 8} whose projected
+   * sampling-phase trajectory M / K stays at or above 2 macro steps,
+   * where M is the median trajectory length (macro steps) over the
+   * final quarter of warmup. Scaling the frozen macro time by K
+   * divides the trajectory length by K (the physical U-turn time is
+   * fixed), so M / K < 2 is the immediate-U-turn regime (F-21's esnc
+   * at K = 8); M < 4 or an empty window select K = 1. The explicit
+   * `step_freeze_multiplier` is ignored in adaptive mode. Adaptive
+   * mode touches no warmup arithmetic, so warmup draws stay
+   * bit-identical either way.
+   *
    * @return The Walnuts sampler with current tuning parameter estimates.
    */
   WalnutsSampler<F, RNG, H> sampler() {
     double frozen_step = step_size();
     const double mult = warmup_cfg_.get().step_freeze_multiplier();
-    if (mult != 1.0) frozen_step *= mult;
+    if (warmup_cfg_.get().adaptive_step_multiplier()) {
+      const double m = late_depth_median();
+      if (m >= 4.0) {
+        const double k = std::exp2(std::floor(std::log2(m / 2.0)));
+        chosen_multiplier_ = std::min(8.0, k);
+      } else {
+        chosen_multiplier_ = 1.0;
+      }
+      frozen_step *= chosen_multiplier_;
+    } else if (mult != 1.0) {
+      frozen_step *= mult;
+    }
     handler_.get().on_warmup_complete(frozen_step, inv_mass());
     return WalnutsSampler<F, RNG, H>(
         rand_.rng(), handler_, logp_grad_.logp_grad_, theta_, inv_mass(),
@@ -390,6 +447,57 @@ class AdaptiveWalnuts {
    * @return The step size.
    */
   double step_size() const { return adam_.step_size(); }
+
+  /**
+   * @brief Return the multiplier chosen by the adaptive rule.
+   *
+   * Meaningful only in adaptive mode after `sampler()` has run (1.0
+   * before, and always 1.0 in explicit-multiplier mode).
+   *
+   * @return The chosen freeze multiplier.
+   */
+  double chosen_step_multiplier() const noexcept { return chosen_multiplier_; }
+
+  /**
+   * @brief Return the median late-warmup trajectory length in macro
+   * steps (the adaptive rule's discriminator).
+   *
+   * Zero when no depths were recorded (adaptive mode off, or an empty
+   * window). Even counts take the mean of the two central order
+   * statistics.
+   *
+   * @return The median of 2^depth over the late-warmup window.
+   */
+  double late_depth_median() const {
+    if (late_depths_.empty()) return 0.0;
+    std::vector<std::size_t> s(late_depths_);
+    std::sort(s.begin(), s.end());
+    const std::size_t n = s.size();
+    return n % 2 == 1 ? static_cast<double>(s[n / 2])
+                      : 0.5 * static_cast<double>(s[n / 2 - 1] + s[n / 2]);
+  }
+
+  /**
+   * @brief Return the mean late-warmup trajectory length in macro
+   * steps (diagnostic companion to the median discriminator).
+   *
+   * @return The mean of 2^depth over the late-warmup window.
+   */
+  double late_depth_mean() const {
+    if (late_depths_.empty()) return 0.0;
+    double sum = 0.0;
+    for (std::size_t v : late_depths_) sum += static_cast<double>(v);
+    return sum / static_cast<double>(late_depths_.size());
+  }
+
+  /**
+   * @brief Return the number of recorded late-warmup depths.
+   *
+   * @return The late-window observation count.
+   */
+  std::size_t late_depth_count() const noexcept {
+    return late_depths_.size();
+  }
 
   /**
    * @brief Return the minimum number of micro steps per macro step.
@@ -465,6 +573,19 @@ class AdaptiveWalnuts {
 
   /** The estimator for the minimum number of micro steps per macro step. */
   detail::MinMicroStepsAdaptHandler min_micro_estimator_;
+
+  /** F-29: whether late-warmup trajectory depths are being recorded. */
+  bool recording_depths_ = false;
+
+  /** F-29: first iteration of the late-warmup diagnostic window. */
+  std::size_t late_window_start_ =
+      std::numeric_limits<std::size_t>::max();
+
+  /** F-29: trajectory lengths (macro steps) in the late window. */
+  std::vector<std::size_t> late_depths_;
+
+  /** F-29: the multiplier the adaptive rule chose (1.0 until then). */
+  double chosen_multiplier_ = 1.0;
 };
 
 }  // namespace walnutpie

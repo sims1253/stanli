@@ -74,6 +74,23 @@ struct WalnutsConfig {
   // for (F-11.2: denoised 0.057 vs stock 0.22, ESS/draw up at 1.5-3.5x
   // wall).
   double step_freeze_multiplier = 1.0;
+  // F-29: choose that freeze multiplier per chain instead of the
+  // global constant -- K from the pre-stated rule on the late-warmup
+  // trajectory-depth distribution (median macro steps M over the last
+  // quarter of warmup; largest grid K in {1,2,4,8} with M/K >= 2).
+  // Motivation: F-21's grid found no GLOBAL K (esnc peaks K=4 and
+  // collapses at K=8 -- trajectories U-turn immediately; logmesq and
+  // kidscore need K=8); the discriminator is exactly the projected
+  // trajectory depth. false (default) = explicit multiplier, stock.
+  bool step_mult_auto = false;
+  // F-29: shrink both MassEstimator variance estimates toward their
+  // own means at every estimate, trace-preserving per vector
+  // (var <- (1-L) var + L mean(var); 0 = off, the original
+  // behavior). Tests F-28's recorded hypothesis: shrinkage pays on a
+  // sampler whose step size does not collapse under isotropy (F-28:
+  // NUTS' dual-averaging eps collapsed 6-32x; walnuts' within-orbit
+  // step adaptation is hypothesized not to).
+  double mass_mean_shrink = 0.0;
 };
 
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.
