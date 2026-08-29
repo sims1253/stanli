@@ -1172,86 +1172,91 @@ void emit_normal_lpdf(Emitter& em, const stanli::Op& op, int oi) {
   const std::string p0 = "p" + std::to_string(oi) + "_0";
   const std::string p1 = "p" + std::to_string(oi) + "_1";
   const std::string p2 = "p" + std::to_string(oi) + "_2";
-  // F-25: for wide vectors the loop rides block-of-4 lanes (the F-7 GLM
-  // convention, N >= 32): per-element arithmetic identical per lane, the
-  // acc / scalar-arg partial reductions accumulate into 4 lane sums and
-  // combine ((s0+s1)+s2)+s3 — the deliberate, gate-arbitrated
-  // reassociation. Vector partials are stored per lane (unchanged).
-  const bool lane4 = d.N >= 32;
+  // F-25: wide scalar-sigma loops ride the F-7 multi-pass shape (the
+  // bernoulli/G emitter pattern): pass A = elementwise y_scaled (+ vector
+  // partials; auto-vectorizes), pass B = pure block-of-4 reductions over
+  // the pass-A vector (few live values -> 4-wide SLP, the GLM-bwd shape).
+  // Per-element arithmetic identical; only reduction structure
+  // reassociates (lane sums combine ((s0+s1)+s2)+s3) - 1e-9 gate
+  // arbitrates. The y_scaled vector is a block-local array: fwd-only, so
+  // no S spill and no scratch growth. Non-scalar sigma / short loops keep
+  // the original single-loop form.
+  const bool lane4 = d.N >= 32 && em.len(op.in[2]) == 1;
   em.emit("{ /* op " + std::to_string(oi) + " NORMAL_LPDF */");
   zero_scalar_partials(em, op, oi, 3);
   em.emit("  double acc = 0.0;");
   if (lane4) {
+    const std::string w = "w" + std::to_string(oi);
+    const std::string ns = std::to_string(d.N);
+    em.emit("  double " + w + "[" + ns + "];");
+    em.emit("  const double isigc = 1.0 / " + em.vref(op.in[2], "0") + ";");
+    em.emit("  for (int i = 0; i < " + ns + "; i++) {");
+    em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
+            em.vref(op.in[1], "i") + ") * isigc;");
+    em.emit("    " + w + "[i] = ys;");
+    if (a0 && em.len(op.in[0]) > 1)
+      em.emit("    " + em.temp(p0, "i") + " = -isigc * ys;");
+    if (a1 && em.len(op.in[1]) > 1)
+      em.emit("    " + em.temp(p1, "i") + " = isigc * ys;");
+    em.emit("  }");
     em.emit("  double a0l = 0.0, a1l = 0.0, a2l = 0.0, a3l = 0.0; int i = 0;");
+    if (a2)
+      em.emit("  double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;");
     if (a0 && em.len(op.in[0]) == 1)
       em.emit("  double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;");
     if (a1 && em.len(op.in[1]) == 1)
       em.emit("  double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0;");
-    if (a2 && em.len(op.in[2]) == 1)
-      em.emit("  double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;");
-    em.emit("  for (; i + 3 < " + std::to_string(d.N) + "; i += 4) {");
+    em.emit("  for (; i + 3 < " + ns + "; i += 4) {");
     for (int j = 0; j < 4; ++j) {
       const std::string k = std::to_string(j);
-      const std::string ij = "i+" + k;
-      em.emit("    const double is" + k + " = 1.0 / " + em.vref(op.in[2], ij) +
-              ";");
-      em.emit("    const double ys" + k + " = (" + em.vref(op.in[0], ij) +
-              " - " + em.vref(op.in[1], ij) + ") * is" + k + ";");
-      em.emit("    a" + k + "l += ys" + k + " * ys" + k + ";");
-      em.emit("    const double sd" + k + " = is" + k + " * ys" + k + ";");
-      if (a0) {
-        if (em.len(op.in[0]) == 1)
-          em.emit("    q" + k + " -= sd" + k + ";");
-        else
-          em.emit("    " + em.temp(p0, ij) + " = -sd" + k + ";");
-      }
-      if (a1) {
-        if (em.len(op.in[1]) == 1)
-          em.emit("    r" + k + " += sd" + k + ";");
-        else
-          em.emit("    " + em.temp(p1, ij) + " = sd" + k + ";");
-      }
-      if (a2) {
-        if (em.len(op.in[2]) == 1)
-          em.emit("    g" + k + " += is" + k + " * (ys" + k + " * ys" + k +
-                  ") - is" + k + ";");
-        else
-          em.emit("    " + em.temp(p2, ij) + " = is" + k + " * (ys" + k +
-                  " * ys" + k + ") - is" + k + ";");
-      }
+      const std::string wj = w + "[i+" + k + "]";
+      em.emit("    a" + k + "l += " + wj + " * " + wj + ";");
+      if (a2) em.emit("    g" + k + " += isigc * (" + wj + " * " + wj +
+                      ") - isigc;");
+      if (a0 && em.len(op.in[0]) == 1)
+        em.emit("    q" + k + " -= isigc * " + wj + ";");
+      if (a1 && em.len(op.in[1]) == 1)
+        em.emit("    r" + k + " += isigc * " + wj + ";");
     }
     em.emit("  }");
     em.emit("  acc = ((a0l + a1l) + a2l) + a3l;");
+    if (a2) em.emit("  " + em.temp(p2) + " += ((g0 + g1) + g2) + g3;");
     if (a0 && em.len(op.in[0]) == 1)
-      em.emit("  " + em.temp(p0) + " += ((q0 + q1) + q2) + q3;");
+      em.emit("  " + em.temp(p0) + " -= ((q0 + q1) + q2) + q3;");
     if (a1 && em.len(op.in[1]) == 1)
       em.emit("  " + em.temp(p1) + " += ((r0 + r1) + r2) + r3;");
-    if (a2 && em.len(op.in[2]) == 1)
-      em.emit("  " + em.temp(p2) + " += ((g0 + g1) + g2) + g3;");
-    em.emit("  for (; i < " + std::to_string(d.N) + "; i++) {");
+    em.emit("  for (; i < " + ns + "; i++) {");
+    em.emit("    acc += " + w + "[i] * " + w + "[i];");
+    if (a2) em.emit("    " + em.temp(p2) + " += isigc * (" + w + "[i] * " +
+                    w + "[i]) - isigc;");
+    if (a0 && em.len(op.in[0]) == 1)
+      em.emit("    " + em.temp(p0) + " -= isigc * " + w + "[i];");
+    if (a1 && em.len(op.in[1]) == 1)
+      em.emit("    " + em.temp(p1) + " += isigc * " + w + "[i];");
+    em.emit("  }");
   } else {
     em.emit("  for (int i = 0; i < " + std::to_string(d.N) + "; i++) {");
+    em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
+    em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
+            em.vref(op.in[1], "i") + ") * isig;");
+    em.emit("    acc += ys * ys;");
+    em.emit("    const double sd = isig * ys;");
+    if (a0) {
+      if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= sd;");
+      else em.emit("    " + em.temp(p0, "i") + " = -sd;");
+    }
+    if (a1) {
+      if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += sd;");
+      else em.emit("    " + em.temp(p1, "i") + " = sd;");
+    }
+    if (a2) {
+      if (em.len(op.in[2]) == 1)
+        em.emit("    " + em.temp(p2) + " += isig * (ys * ys) - isig;");
+      else
+        em.emit("    " + em.temp(p2, "i") + " = isig * (ys * ys) - isig;");
+    }
+    em.emit("  }");
   }
-  em.emit("    const double isig = 1.0 / " + em.vref(op.in[2], "i") + ";");
-  em.emit("    const double ys = (" + em.vref(op.in[0], "i") + " - " +
-          em.vref(op.in[1], "i") + ") * isig;");
-  em.emit("    acc += ys * ys;");
-  em.emit("    const double sd = isig * ys;");
-  if (a0) {
-    if (em.len(op.in[0]) == 1) em.emit("    " + em.temp(p0) + " -= sd;");
-    else em.emit("    " + em.temp(p0, "i") + " = -sd;");
-  }
-  if (a1) {
-    if (em.len(op.in[1]) == 1) em.emit("    " + em.temp(p1) + " += sd;");
-    else em.emit("    " + em.temp(p1, "i") + " = sd;");
-  }
-  if (a2) {
-    if (em.len(op.in[2]) == 1)
-      em.emit("    " + em.temp(p2) + " += isig * (ys * ys) - isig;");
-    else
-      em.emit("    " + em.temp(p2, "i") + " = isig * (ys * ys) - isig;");
-  }
-  em.emit("  }");
   em.emit("  double lp = -0.5 * acc;");
   if (!d.propto)
     em.emit("  lp += NEG_LOG_SQRT_TWO_PI * (double)" + std::to_string(d.N) +
@@ -3138,11 +3143,13 @@ int main(int argc, char** argv) {
   }
   stanli::register_fortk_region_kernel();
 
-  // F-25 (v5): NORMAL_LPDF fwd block-of-4 (N>=32), FMA-bwd scalar-cell
-  // reductions block-of-4 (n>=32), bwd la memset elimination via
-  // first-write conversion (converted classes only; anything uninstrumented
-  // keeps the memset and stays exact).
-  const std::string emitter_version = "fortk-t2r-v5";
+  // F-25 (v6, multi-pass): NORMAL_LPDF wide scalar-sigma loops ride the
+  // F-7 multi-pass shape (pass A elementwise y_scaled into a block-local
+  // array, pass B pure block-of-4 reductions); FMA-bwd scalar-cell
+  // reductions block-of-4 (n>=32); bwd la memset elimination via
+  // first-write conversion (converted classes only; anything
+  // uninstrumented keeps the memset and stays exact).
+  const std::string emitter_version = "fortk-t2r-v6";
 
   double t0 = now_s();
   std::string tmir;
