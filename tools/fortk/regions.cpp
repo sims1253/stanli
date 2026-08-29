@@ -4331,7 +4331,11 @@ int main(int argc, char** argv) {
   // override of the calibrated lag-1 threshold; --wexit-force-iter =
   // calibration-only forced exit at one boundary (never in campaign).
   fortk_f22::WexitOpts wexit_opts;  // lag1_tol default set below (const)
-  const double WEXIT_LAG1_TOL = 0.0;  // calibrated; filled at calibration
+  // F-27 calibrated on the dev model wells_dist100_model (3 seeds x 4
+  // chains; logs/fortk-f27.md CALIBRATION RESULT): pre-stated rule =
+  // geometric midpoint of worst equivalent-boundary lag1 (0.500) and best
+  // non-equivalent lag1 (0.251) = 0.354, rounded toward rejection.
+  const double WEXIT_LAG1_TOL = 0.35;
   bool sample_wexit = false;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
