@@ -2962,6 +2962,55 @@ struct LeanNuts {
   double W_V = 0, fwd_V = 0, bck_V = 0, sample_V = 0, prop_V = 0;
   std::vector<double> d_zpf_V;
 
+  // ---------------------------------------------------------------------
+  // fortk F-30 (state-model rewrite, --lean-arena, default off): a FLAT
+  // ARENA state model for the tree traversal. The per-depth state that
+  // f24 kept in SIX separate per-depth arrays (d_zpf/d_pi/d_psi/d_ri/
+  // d_pf/d_psf/d_rf) becomes ONE contiguous RECORD per depth, and the
+  // build_tree RECURSION becomes an EXPLICIT STACK of frames (fixed
+  // array, max_depth+2 entries) — zero per-transition allocation, and
+  // each merge sweep's record streams live in one contiguous block.
+  //
+  // The records are IN ADDITION to the f24 arrays (which the UNTOUCHED
+  // transition() keeps using, so --lean alone stays byte-identical by
+  // construction); allocated once here — nothing in the arena hot path
+  // constructs or frees anything.
+  //
+  // Record layout, per depth d (9n doubles, rec_base + d*9n):
+  //   [0  .. 3n ) zpf         the frame's z_prop_final point block
+  //   [3n .. 4n ) rho_init    first subtree's rho sum
+  //   [4n .. 5n ) rho_final   second subtree's rho sum
+  //   [5n .. 6n ) p_init_end  first subtree's end momentum
+  //   [6n .. 7n ) ps_init_end first subtree's end p_sharp
+  //   [7n .. 8n ) p_final_beg second subtree's begin momentum
+  //   [8n .. 9n ) ps_final_beg second subtree's begin p_sharp
+  // ---------------------------------------------------------------------
+  static constexpr int64_t kRecMul = 9;  // record stride = 9n doubles
+  std::vector<double> rec_arena_;
+  double* rec_base = nullptr;
+  bool use_arena = false;  // set by the run_* driver before transitions
+
+  // An explicit-stack frame. Reference arguments of the recursive
+  // build_tree become POINTERS to the owner's slot (the transition's
+  // locals, or the parent frame's zpf_V/lsw_* members), so the
+  // pass-by-reference chains of the recursion are reproduced exactly.
+  struct AFrame {
+    int depth = 0, stage = 0;  // stage: 0=run-first, 1=deliver+push-second,
+                               // 2=merge; leaf executes inline
+    double sign = 1;
+    double *z_prop = nullptr, *ps_beg = nullptr, *ps_end = nullptr,
+           *r = nullptr, *p_beg_out = nullptr, *p_end_out = nullptr;
+    double *z_prop_V = nullptr, *lsw_out = nullptr;  // owner slots
+    // Frame-owned state (the recursion's locals).
+    double zpf_V = 0, lsw_init = 0, lsw_final = 0;
+    bool valid_init = false, valid_final = false;
+    // Record slots for this frame's depth (derived on push).
+    double *zpf = nullptr, *rho_init = nullptr, *rho_final = nullptr,
+           *p_init_end = nullptr, *ps_init_end = nullptr,
+           *p_final_beg = nullptr, *ps_final_beg = nullptr;
+  };
+  std::vector<AFrame> aframes_;  // fixed stack, max_depth + 2 entries
+
   LeanNuts(stanli::Executor& ex_in, stan::rng_t& rng_in, int64_t n_in,
            const double* inv_m_in, double eps_in, int max_depth_in)
       : n(n_in), ex(ex_in), rng(rng_in), unif(rng_in),
@@ -3001,6 +3050,12 @@ struct LeanNuts {
     d_pi = a + opi; d_psi = a + opsi; d_ri = a + ori; d_pf = a + opf;
     d_psf = a + opsf; d_rf = a + orf;
     d_zpf_V.assign((size_t)slots, 0.0);
+    // F-30: the record arena (9n per depth) + the fixed frame stack.
+    // One allocation each, at construction; no RNG contact — the --lean
+    // path's draws are unaffected by the extra memory.
+    rec_arena_.assign((size_t)(kRecMul * n * slots), 0.0);
+    rec_base = rec_arena_.data();
+    aframes_.assign((size_t)(max_depth + 2), AFrame{});
   }
 
   inline double* pt_q(double* blk) { return blk; }
@@ -3319,6 +3374,290 @@ struct LeanNuts {
     o.divergent = divergent;
   }
 
+  // -------------------------------------------------------------------
+  // fortk F-30: the ARENA transition + explicit-stack build_tree.
+  //
+  // Sampling algorithm preserved EXACTLY vs f24's transition/build_tree:
+  // same prologue sweep, same 4 copy_pts, same direction draw + swap
+  // sweeps, same while-merge formula, same lse/exp/uniform sites, same
+  // leaf sweeps A/B, same T_seq, same epilogue. THREE structural deltas
+  // only (all pre-stated in the F-30 log before building):
+  //   F1. The recursive code's `copy_pt(z_prop_final, W)` after the
+  //       first child (the ps_point ctor-seed stock keeps) is DEAD: the
+  //       block is provably fully overwritten (leaf/merge copy chains)
+  //       before any read, and on invalid subtrees it is never read.
+  //       Dropped.
+  //   F2. Every rho buffer receives EXACTLY ONE write per owning frame
+  //       run (a leaf's single += pi, or the subtree root's single
+  //       merge += rs); the zero passes existed only because += was the
+  //       uniform op. All zero passes die; += on rho becomes = (the
+  //       only observable difference is -0.0 vs +0.0, which enters the
+  //       criterion dots whose consumers are > 0 comparisons — sign of
+  //       zero cannot flip them; draw values never touch rho).
+  //   A2.  Recursion -> explicit stack of frames (post-order identical:
+  //       same leaf order, same merge order => same RNG draw sites in
+  //       the same order, same FP arithmetic). Zero per-transition
+  //       allocation; the frame stack and the flat records are
+  //       constructor-owned.
+  // TARGET: bitwise-identical draws to f24 --lean (declared statistical
+  // class regardless; if the CSV md5 holds it is proven).
+  // -------------------------------------------------------------------
+  bool build_tree_arena(int depth, double* z_prop, double* z_prop_V,
+                        double* ps_beg, double* ps_end, double* r,
+                        double* p_beg_out, double* p_end_out, double H0,
+                        double sign, int& n_leapfrog, double& log_sum_weight,
+                        double& sum_metro) {
+    const int64_t n64 = n;
+    // Root frame.
+    AFrame& f0 = aframes_[0];
+    f0.depth = depth;
+    f0.stage = 0;
+    f0.sign = sign;
+    f0.z_prop = z_prop;
+    f0.z_prop_V = z_prop_V;
+    f0.ps_beg = ps_beg;
+    f0.ps_end = ps_end;
+    f0.r = r;
+    f0.p_beg_out = p_beg_out;
+    f0.p_end_out = p_end_out;
+    f0.lsw_out = &log_sum_weight;
+    int sp = 0;
+    bool valid = false;
+    while (true) {
+      AFrame& f = aframes_[sp];
+      if (f.depth == 0) {
+        // LEAF — the recursive leaf, verbatim, over the frame's slots.
+        const double eps_s = f.sign * eps;
+        leapfrog_pre(eps_s);
+        ++n_leapfrog;
+        double T = 0;
+        {
+          const double half = 0.5 * eps_s;
+          double* p = pt_p(W);
+          double* g = pt_g(W);
+          for (int64_t i = 0; i < n; ++i) {
+            const double pi = p[i] + half * g[i];
+            p[i] = pi;
+            const double psi = inv_m[i] * pi;
+            f.ps_beg[i] = psi;
+            f.ps_end[i] = psi;
+            f.r[i] = pi;  // F2: SET (the recursive += landed on a fresh zero)
+            f.p_beg_out[i] = pi;
+            f.p_end_out[i] = pi;
+            T += psi * pi;
+          }
+        }
+        double h = 0.5 * T + W_V;
+        if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
+        if ((h - H0) > 1000.0) divergent = true;
+        *f.lsw_out = lse(*f.lsw_out, H0 - h);
+        if (H0 - h > 0)
+          sum_metro += 1;
+        else
+          sum_metro += std::exp(H0 - h);
+        copy_pt(f.z_prop, *f.z_prop_V, W, W_V);
+        valid = !divergent;
+      } else if (f.stage == 0) {
+        // Push the FIRST child; its outputs land in this frame's record
+        // (rho_init / p_init_end / ps_init_end) and the pass-through
+        // argument slots. No zero pass on rho_init (F2).
+        f.stage = 1;
+        f.lsw_init = -std::numeric_limits<double>::infinity();
+        const int64_t ro = kRecMul * n64 * (int64_t)f.depth;
+        f.zpf = rec_base + ro;
+        f.rho_init = f.zpf + 3 * n64;
+        f.rho_final = f.rho_init + n64;
+        f.p_init_end = f.rho_final + n64;
+        f.ps_init_end = f.p_init_end + n64;
+        f.p_final_beg = f.ps_init_end + n64;
+        f.ps_final_beg = f.p_final_beg + n64;
+        AFrame& c = aframes_[++sp];
+        c.depth = f.depth - 1;
+        c.stage = 0;
+        c.sign = f.sign;
+        c.z_prop = f.z_prop;
+        c.z_prop_V = f.z_prop_V;
+        c.ps_beg = f.ps_beg;
+        c.ps_end = f.ps_init_end;
+        c.r = f.rho_init;
+        c.p_beg_out = f.p_beg_out;
+        c.p_end_out = f.p_init_end;
+        c.lsw_out = &f.lsw_init;
+        continue;
+      } else if (f.stage == 1) {
+        if (!f.valid_init) {
+          valid = false;  // propagate the invalid subtree, exactly as the
+                          // recursion's early return
+        } else {
+          // Push the SECOND child. F1: the recursive dead-seed
+          // copy_pt(z_prop_final, W) is dropped — the block is written
+          // before any read (or never read, on the invalid path).
+          f.stage = 2;
+          f.lsw_final = -std::numeric_limits<double>::infinity();
+          AFrame& c = aframes_[++sp];
+          c.depth = f.depth - 1;
+          c.stage = 0;
+          c.sign = f.sign;
+          c.z_prop = f.zpf;
+          c.z_prop_V = &f.zpf_V;
+          c.ps_beg = f.ps_final_beg;
+          c.ps_end = f.ps_end;
+          c.r = f.rho_final;
+          c.p_beg_out = f.p_final_beg;
+          c.p_end_out = f.p_end_out;
+          c.lsw_out = &f.lsw_final;
+          continue;
+        }
+      } else {  // stage 2 — second subtree done
+        if (!f.valid_final) {
+          valid = false;  // propagate, exactly as the recursion's early
+                          // return before the merge
+        } else {
+        double lsw_sub = lse(f.lsw_init, f.lsw_final);
+        *f.lsw_out = lse(*f.lsw_out, lsw_sub);
+        if (f.lsw_final > lsw_sub) {
+          copy_pt(f.z_prop, *f.z_prop_V, f.zpf, f.zpf_V);
+        } else {
+          double accept_prob = std::exp(f.lsw_final - lsw_sub);
+          if (unif() < accept_prob)
+            copy_pt(f.z_prop, *f.z_prop_V, f.zpf, f.zpf_V);
+        }
+        // The F-24 dot-batched merge sweep, streams from ONE record:
+        // rho sums + all six criterion dots in one pass. r is SET (F2)
+        // — the recursion's += landed on a fresh zero.
+        double d1p = 0, d1m = 0, d2p = 0, d2m = 0, d3p = 0, d3m = 0;
+        for (int64_t i = 0; i < n; ++i) {
+          const double rs = f.rho_init[i] + f.rho_final[i];
+          f.r[i] = rs;
+          const double e1 = f.rho_init[i] + f.p_final_beg[i];
+          const double e2 = f.rho_final[i] + f.p_init_end[i];
+          d1p += f.ps_end[i] * rs;
+          d1m += f.ps_beg[i] * rs;
+          d2p += f.ps_final_beg[i] * e1;
+          d2m += f.ps_beg[i] * e1;
+          d3p += f.ps_end[i] * e2;
+          d3m += f.ps_init_end[i] * e2;
+        }
+        valid = d1p > 0 && d1m > 0 && d2p > 0 && d2m > 0 && d3p > 0 &&
+                d3m > 0;
+        }
+      }
+      // Pop with `valid`.
+      if (sp == 0) return valid;
+      AFrame& p = aframes_[sp - 1];
+      if (p.stage == 1)
+        p.valid_init = valid;
+      else
+        p.valid_final = valid;
+      --sp;
+    }
+  }
+
+  void transition_arena(TransitionOut& o) {
+    // Prologue: verbatim f24 (momentum draw + endpoint pairs + p_sharp
+    // + rho, one sweep; 4 copy_pts).
+    {
+      double* p = pt_p(W);
+      for (int64_t i = 0; i < n; ++i) {
+        const double pi = norm() / std::sqrt(inv_m[i]);
+        p[i] = pi;
+        p_ff[i] = pi;
+        p_fb[i] = pi;
+        p_bf[i] = pi;
+        p_bb[i] = pi;
+        rho[i] = pi;
+        const double psi = inv_m[i] * pi;
+        ps_ff[i] = psi;
+        ps_fb[i] = psi;
+        ps_bf[i] = psi;
+        ps_bb[i] = psi;
+      }
+    }
+
+    copy_pt(z_fwd, fwd_V, W, W_V);
+    copy_pt(z_bck, bck_V, z_fwd, fwd_V);
+    copy_pt(z_sample, sample_V, z_fwd, fwd_V);
+    copy_pt(z_propose, prop_V, z_fwd, fwd_V);
+
+    double log_sum_weight = 0;
+    double H0 = H_working();
+    int n_leapfrog = 0;
+    double sum_metro = 0;
+    int depth = 0;
+    divergent = false;
+
+    while (depth < max_depth) {
+      // F2: the two rho zero passes per while-iteration DIE — rho_f is
+      // SET by the subtree's single write, rho_b by the swap sweep.
+      bool valid_subtree = false;
+      double lsw_sub = -std::numeric_limits<double>::infinity();
+
+      if (unif() > 0.5) {
+        copy_pt(W, W_V, z_fwd, fwd_V);
+        for (int64_t i = 0; i < n; ++i) {  // the swap sweep (verbatim f24)
+          rho_b[i] = rho[i];
+          p_bf[i] = p_ff[i];
+          ps_bf[i] = ps_ff[i];
+        }
+        valid_subtree = build_tree_arena(depth, z_propose, &prop_V, ps_fb,
+                                         ps_ff, rho_f, p_fb, p_ff, H0, 1,
+                                         n_leapfrog, lsw_sub, sum_metro);
+        copy_pt(z_fwd, fwd_V, W, W_V);
+      } else {
+        copy_pt(W, W_V, z_bck, bck_V);
+        for (int64_t i = 0; i < n; ++i) {  // the swap sweep (verbatim f24)
+          rho_f[i] = rho[i];
+          p_fb[i] = p_bb[i];
+          ps_fb[i] = ps_bb[i];
+        }
+        valid_subtree = build_tree_arena(depth, z_propose, &prop_V, ps_bf,
+                                         ps_bb, rho_b, p_bf, p_bb, H0, -1,
+                                         n_leapfrog, lsw_sub, sum_metro);
+        copy_pt(z_bck, bck_V, W, W_V);
+      }
+      if (!valid_subtree) break;
+      ++depth;
+
+      if (lsw_sub > log_sum_weight) {
+        copy_pt(z_sample, sample_V, z_propose, prop_V);
+      } else {
+        double accept_prob = std::exp(lsw_sub - log_sum_weight);
+        if (unif() < accept_prob)
+          copy_pt(z_sample, sample_V, z_propose, prop_V);
+      }
+      log_sum_weight = lse(log_sum_weight, lsw_sub);
+
+      // Top-level merge sweep, verbatim f24 (rho SET here, as there).
+      {
+        double d1p = 0, d1m = 0, d2p = 0, d2m = 0, d3p = 0, d3m = 0;
+        for (int64_t i = 0; i < n; ++i) {
+          const double rs = rho_b[i] + rho_f[i];
+          rho[i] = rs;
+          const double e1 = rho_b[i] + p_fb[i];
+          const double e2 = rho_f[i] + p_bf[i];
+          d1p += ps_ff[i] * rs;
+          d1m += ps_bb[i] * rs;
+          d2p += ps_fb[i] * e1;
+          d2m += ps_bb[i] * e1;
+          d3p += ps_ff[i] * e2;
+          d3m += ps_bf[i] * e2;
+        }
+        if (!(d1p > 0 && d1m > 0 && d2p > 0 && d2m > 0 && d3p > 0 &&
+              d3m > 0))
+          break;
+      }
+    }
+
+    // Epilogue, verbatim f24.
+    copy_pt(W, W_V, z_sample, sample_V);
+    o.energy = 0.5 * T_seq(pt_p(z_sample)) + sample_V;
+    o.lp = -sample_V;
+    o.accept = sum_metro / (double)n_leapfrog;
+    o.depth = depth;
+    o.n_leapfrog = n_leapfrog;
+    o.divergent = divergent;
+  }
+
   // Seed the phase from the frozen warmup state (q, V, g consistent).
   void seed(const double* q_in, const double* g_in, double V_in) {
     std::memcpy(pt_q(W), q_in, sizeof(double) * (size_t)n);
@@ -3431,7 +3770,11 @@ inline uint64_t fnv_bytes(const void* p, size_t nbytes) {
 
 // The full lean arm: stock warmup (byte-identical to run_nuts's) + lean
 // sampling. Same draw/stats contract as stanli::run_nuts.
-LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
+// F-30: arena=true swaps the transition for the flat-arena explicit-
+// stack traversal (everything else identical); default false = the
+// untouched f24 path.
+LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg,
+                         bool arena = false) {
   using rng_t = stan::rng_t;
   LeanResult res;
   stanli::ExecutorModel model(ex);
@@ -3511,10 +3854,14 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
 
   const double tl0 = now_s();
   LeanNuts lean(ex, rng, n, inv_m.data(), eps, cfg.max_depth);
+  lean.use_arena = arena;
   lean.seed(q0.data(), g_raw.data(), z.V);
   LeanNuts::TransitionOut o;
   for (int i = 0; i < cfg.samples; ++i) {
-    lean.transition(o);
+    if (lean.use_arena)
+      lean.transition_arena(o);
+    else
+      lean.transition(o);
     res.sum_accept += o.accept;
     res.sum_depth += o.depth;
     res.sum_leapfrog += o.n_leapfrog;
@@ -3539,7 +3886,8 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg) {
 // code arm C executes, fed the same doubles in the same order (the F-22
 // finding: the lean loop's per-element arithmetic is bitwise stock's).
 LeanResult run_lean_nuts_full(stanli::Executor& ex,
-                              const stanli::NutsConfig& cfg) {
+                              const stanli::NutsConfig& cfg,
+                              bool arena = false) {
   using rng_t = stan::rng_t;
   LeanResult res;
   stan::callbacks::logger logger;
@@ -3564,6 +3912,7 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
 
   // base_hmc ctor: nom_epsilon_(0.1); max depth via LeanNuts ctor.
   LeanNuts lean(ex, rng, n, inv_m.data(), 0.1, cfg.max_depth);
+  lean.use_arena = arena;  // F-30: arena transitions from iteration 0
   double nom_eps = 0.1;
   lean.seed_partial(q.data());
 
@@ -3585,7 +3934,10 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
   for (int i = 0; i < cfg.warmup; ++i) {
     lean.eps = nom_eps;  // sample_stepsize (jitter 0): epsilon_ = nom_epsilon_
     const double eps_used = nom_eps;
-    lean.transition(o);
+    if (lean.use_arena)
+      lean.transition_arena(o);
+    else
+      lean.transition(o);
     res.sum_accept_warmup += o.accept;
     res.sum_depth_warmup += o.depth;
     res.sum_leapfrog_warmup += o.n_leapfrog;
@@ -3637,7 +3989,10 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
   const double tl0 = now_s();
   for (int i = 0; i < cfg.samples; ++i) {
     lean.eps = nom_eps;
-    lean.transition(o);
+    if (lean.use_arena)
+      lean.transition_arena(o);
+    else
+      lean.transition(o);
     res.sum_accept += o.accept;
     res.sum_depth += o.depth;
     res.sum_leapfrog += o.n_leapfrog;
@@ -3673,6 +4028,15 @@ __attribute__((noinline)) static fortk_f22::LeanResult cg_lean_run(
   return fortk_f22::run_lean_nuts_full(ex, cfg);
 }
 
+// F-30 instrument: the arena arm's own uniquely-named noinline wrapper
+// (callgrind --toggle-collect='*cg_lean_arena_run*' selects exactly one
+// full arena sampling run; the f24 --lean arm keeps cg_lean_run).
+__attribute__((noinline)) static fortk_f22::LeanResult cg_lean_arena_run(
+    stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup) {
+  if (stock_warmup) return fortk_f22::run_lean_nuts(ex, cfg, /*arena=*/true);
+  return fortk_f22::run_lean_nuts_full(ex, cfg, /*arena=*/true);
+}
+
 
 }  // namespace
 
@@ -3702,7 +4066,8 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
-                 "[--lean [--lean-stock-warmup]] [--sample-arm 0|1] "
+                 "[--lean [--lean-stock-warmup] [--lean-arena]] "
+                 "[--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
   }
@@ -3733,6 +4098,11 @@ int main(int argc, char** argv) {
   // --lean-stock-warmup selects the F-22 two-phase mode as the fallback.
   bool sample_lean = false;
   bool sample_lean_stock_warmup = false;
+  // F-30: --lean-arena (implies --lean, default off) swaps the lean
+  // transition for the flat-arena explicit-stack traversal. --lean alone
+  // keeps calling the UNTOUCHED f24 transition (byte-identical by
+  // construction); no flag = the default path, untouched.
+  bool sample_lean_arena = false;
   int sample_arm = -1;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
@@ -3792,6 +4162,9 @@ int main(int argc, char** argv) {
     else if (a == "--lean-stock-warmup") {
       sample_lean = true;
       sample_lean_stock_warmup = true;
+    } else if (a == "--lean-arena") {  // F-30 (pre-registered)
+      sample_lean = true;
+      sample_lean_arena = true;
     } else if (a == "--sample-arm" && i + 1 < argc) {
       sample_arm = std::stoi(argv[++i]);
       if (sample_arm != 0 && sample_arm != 1)
@@ -4691,7 +5064,11 @@ int main(int argc, char** argv) {
     fortk_f22::LeanResult lean_res;
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
-      if (sample_lean) {
+      if (sample_lean && sample_lean_arena) {  // F-30: the arena arm
+        lean_res = cg_lean_arena_run(ex1, cfg, sample_lean_stock_warmup);
+        d1 = lean_res.draws;
+        st1 = lean_res.stats;
+      } else if (sample_lean) {
         lean_res = cg_lean_run(ex1, cfg, sample_lean_stock_warmup);
         d1 = lean_res.draws;
         st1 = lean_res.stats;
@@ -4792,6 +5169,9 @@ int main(int argc, char** argv) {
       const double nd = (double)cfg.samples;
       std::printf("LEAN_WALL warmup_s=%.6f lean_s=%.6f total_s=%.6f\n",
                   lean_res.warmup_s, lean_res.lean_s, t_ex1_sample);
+      if (sample_lean_arena)  // F-30: arm marker (arena mode only)
+        std::printf("LEAN_ARENA mode=1 stock_warmup=%d\n",
+                    (int)sample_lean_stock_warmup);
       std::printf("LEAN_STATS sampler=lean seed=%u chain_id=%d draws=%zu "
                   "eps_frozen=%.6g accept_mean=%.4f depth_mean=%.3f "
                   "leapfrog_mean=%.3f divergent=%lld\n",
