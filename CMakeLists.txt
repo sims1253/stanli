@@ -567,6 +567,10 @@ endif()
 # Additive lane tool; see the apin workspace logs/fortk-f4.md.
 add_executable(fortk_t1r tools/fortk/regions.cpp tests/tbb_stub.cpp)
 target_link_libraries(fortk_t1r PRIVATE stanli)
+# F-31: with the embed object the batch tool compiles in-process (no
+# stanc subprocess); without it this is inert and the tool shells out
+# exactly as before.
+stanli_embed_stanc(fortk_t1r)
 # F-7 (T2): absolute path to the vendored vecmath.{h,c} kernels, so emitted
 # region code that #includes "vecmath.h" compiles with -I<dir> and links the
 # kernel TU into the same .so (FORTK_VECMATH_DIR env overrides at runtime).
