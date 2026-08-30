@@ -2894,6 +2894,22 @@ std::string run_stanc(const std::string& stan) {
 // ---------------------------------------------------------------------------
 namespace fortk_f22 {
 
+// fortk F-32 (the gradient-call boundary): the seam. When non-null, every
+// LeanNuts potential evaluation calls fortk_grad_direct(params, n, g, &v)
+// — the WHOLE graph in one C call — instead of Executor::gradient(),
+// whose per-eval packing (adjoint-arena memset, fwd/bwd dispatch-vector
+// walk, region_fwd/region_bwd ctx glue, result harvest, grad memcpy) is
+// 9.5-10.2% of the esnc/esc-class arena-run Ir (F-32 step-1 attribution).
+// F-4b proved the direct fn returns IDENTICAL doubles to the executor on
+// single-region graphs, so the lean draws are bitwise unchanged. Set by
+// main ONLY when the carve is exactly one region AND --lean-direct was
+// given; null everywhere else (--lean / --lean-arena alone / default) so
+// those paths stay byte-identical by construction. File-scope on purpose:
+// every lean-loop driver inherits it without signature churn (--sample's
+// lean arms now; F-31's --fits --lean run_lean_chains after the merge).
+using FortkGradDirect = void (*)(const double*, int, double*, double*);
+FortkGradDirect g_lean_direct_fn = nullptr;
+
 // Verbatim replica of runtime/src/initialize.hpp's initialize_point with
 // FixedInitPolicy::Validate — the header is src-local so the tool cannot
 // include it; the body is copied statement for statement (same
@@ -2990,6 +3006,11 @@ struct LeanNuts {
   double* rec_base = nullptr;
   bool use_arena = false;  // set by the run_* driver before transitions
 
+  // fortk F-32: which gradient path each potential evaluation took
+  // (telemetry for the seam; the counters ride the already-taken branch,
+  // ~9 Ir/eval on a ~350-530 Ir eval).
+  int64_t n_direct_evals = 0, n_exec_evals = 0;
+
   // An explicit-stack frame. Reference arguments of the recursive
   // build_tree become POINTERS to the owner's slot (the transition's
   // locals, or the parent frame's zpf_V/lsw_* members), so the
@@ -3078,6 +3099,19 @@ struct LeanNuts {
     // sweep writes both); standalone callers use eval_pot().
     double* g = pt_g(W);
     double value;
+    if (g_lean_direct_fn) {  // fortk F-32: single-region direct seam
+      // Same params (ex.params_data()), same math, one call — F-4b's
+      // proof: identical doubles to ex.gradient() here, so the draws are
+      // bitwise unchanged. No throw path is lost: a single-region graph
+      // has no interpreted ops left, the emitted region code carries no
+      // domain checks, and a rejected point surfaces as the SAME NaN/-inf
+      // through both paths (the catch below never fires on this seam).
+      g_lean_direct_fn(ex.params_data(), (int)n, g, &value);
+      W_V = -value;
+      ++n_direct_evals;
+      return;
+    }
+    ++n_exec_evals;
     try {
       value = ex.gradient(g);
       W_V = -value;
@@ -3754,6 +3788,8 @@ struct LeanResult {
   int64_t n_divergent_warmup = 0;
   double sum_accept_warmup = 0, sum_depth_warmup = 0, sum_leapfrog_warmup = 0;
   int n_windows = 0;
+  // fortk F-32: seam telemetry — which gradient path each eval took.
+  int64_t n_direct_evals = 0, n_exec_evals = 0;
 };
 
 // F-23: 64-bit FNV-1a over raw doubles — the adapted-state echo and the
@@ -3874,6 +3910,9 @@ LeanResult run_lean_nuts(stanli::Executor& ex, const stanli::NutsConfig& cfg,
     }
   }
   res.lean_s = now_s() - tl0;
+  // fortk F-32: seam telemetry (both phases ran through this LeanNuts).
+  res.n_direct_evals = lean.n_direct_evals;
+  res.n_exec_evals = lean.n_exec_evals;
   return res;
 }
 
@@ -4005,6 +4044,11 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
     }
   }
   res.lean_s = now_s() - tl0;
+  // fortk F-32: seam telemetry (warmup + sampling ran through one
+  // LeanNuts; the stock-warmup fallback counts its warmup evals on the
+  // executor inside run_lean_nuts's own LeanNuts, not here).
+  res.n_direct_evals = lean.n_direct_evals;
+  res.n_exec_evals = lean.n_exec_evals;
   return res;
 }
 
@@ -4033,6 +4077,27 @@ __attribute__((noinline)) static fortk_f22::LeanResult cg_lean_run(
 // full arena sampling run; the f24 --lean arm keeps cg_lean_run).
 __attribute__((noinline)) static fortk_f22::LeanResult cg_lean_arena_run(
     stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup) {
+  // volatile store: differentiates this body from cg_lean_direct_run's so
+  // the linker's identical-code folding cannot merge them (measured live:
+  // ICF gave both wrappers one address, and callgrind's toggle pattern then
+  // never matched the direct arm's run).
+  static volatile int f30_arena_body_marker = 0;
+  f30_arena_body_marker = 1;
+  if (stock_warmup) return fortk_f22::run_lean_nuts(ex, cfg, /*arena=*/true);
+  return fortk_f22::run_lean_nuts_full(ex, cfg, /*arena=*/true);
+}
+
+// fortk F-32 instrument: the direct-seam arm's own uniquely-named noinline
+// wrapper (--lean-arena + the gradient-call seam; callgrind
+// --toggle-collect='*cg_lean_direct_run*' selects exactly one full direct
+// sampling run). The seam itself is the file-scope fortk_f22::
+// g_lean_direct_fn, set by main before any sampling when --lean-direct was
+// given and the carve is exactly one region — this wrapper needs no extra
+// argument so every future lean driver (F-31's --fits --lean) inherits it.
+__attribute__((noinline)) static fortk_f22::LeanResult cg_lean_direct_run(
+    stanli::Executor& ex, const stanli::NutsConfig& cfg, bool stock_warmup) {
+  static volatile int f32_direct_body_marker = 0;  // anti-ICF (see above)
+  f32_direct_body_marker = 1;
   if (stock_warmup) return fortk_f22::run_lean_nuts(ex, cfg, /*arena=*/true);
   return fortk_f22::run_lean_nuts_full(ex, cfg, /*arena=*/true);
 }
@@ -4066,7 +4131,8 @@ int main(int argc, char** argv) {
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
                  "[--census W S] [--fits N [--chains C]] "
                  "[--delta D] [--max-depth N] "
-                 "[--lean [--lean-stock-warmup] [--lean-arena]] "
+                 "[--lean [--lean-stock-warmup] [--lean-arena] "
+                 "[--lean-direct]] "
                  "[--sample-arm 0|1] "
                  "[--profile] [--inspect] [--skip-cache]\n");
     return 2;
@@ -4103,6 +4169,12 @@ int main(int argc, char** argv) {
   // keeps calling the UNTOUCHED f24 transition (byte-identical by
   // construction); no flag = the default path, untouched.
   bool sample_lean_arena = false;
+  // fortk F-32: --lean-direct (implies --lean-arena, default off) routes
+  // the lean loop's potential evaluations through fortk_grad_direct when
+  // the carve is EXACTLY one region (F-4b's eligibility test); multi-
+  // region graphs keep the executor path unchanged. Draws bitwise
+  // unchanged (F-4b proved identical doubles).
+  bool sample_lean_direct = false;
   int sample_arm = -1;
   // F-9: --init pf replaces the uniform(-2,2) init with a draw from one
   // multi-path Pathfinder run over the fused executor; --pf-seed pins that
@@ -4165,6 +4237,10 @@ int main(int argc, char** argv) {
     } else if (a == "--lean-arena") {  // F-30 (pre-registered)
       sample_lean = true;
       sample_lean_arena = true;
+    } else if (a == "--lean-direct") {  // fortk F-32 (pre-registered)
+      sample_lean = true;
+      sample_lean_arena = true;
+      sample_lean_direct = true;
     } else if (a == "--sample-arm" && i + 1 < argc) {
       sample_arm = std::stoi(argv[++i]);
       if (sample_arm != 0 && sample_arm != 1)
@@ -4541,6 +4617,23 @@ int main(int argc, char** argv) {
                   "(needs exactly one region over all ops)\n",
                   plans.size(), plans.empty() ? -1 : plans[0].op_begin,
                   plans.empty() ? -1 : plans[0].op_end, g.ops.size());
+    }
+  }
+
+  // fortk F-32: arm the lean loop's gradient-call seam. Only under
+  // --lean-direct AND the F-4b eligibility test above (exactly one region
+  // covering every op); multi-region graphs keep the executor path
+  // unchanged (hier_2pl class), and every other flag combination leaves
+  // the seam null = f30 behavior byte-identical.
+  if (sample_lean_direct) {
+    if (direct_fn) {
+      fortk_f22::g_lean_direct_fn = direct_fn;
+      std::printf("LEAN_SEAM armed=1 fn=fortk_grad_direct nparams=%lld "
+                  "(lean loop: direct path; stock loop untouched)\n",
+                  (long long)np);
+    } else {
+      std::printf("LEAN_SEAM armed=0 reason=multi-region "
+                  "(executor path unchanged)\n");
     }
   }
 
@@ -5064,7 +5157,11 @@ int main(int argc, char** argv) {
     fortk_f22::LeanResult lean_res;
     const double t_ex1_sample = [&] {
       const double t0s = now_s();
-      if (sample_lean && sample_lean_arena) {  // F-30: the arena arm
+      if (sample_lean_direct) {  // fortk F-32: arena + direct seam
+        lean_res = cg_lean_direct_run(ex1, cfg, sample_lean_stock_warmup);
+        d1 = lean_res.draws;
+        st1 = lean_res.stats;
+      } else if (sample_lean && sample_lean_arena) {  // F-30: the arena arm
         lean_res = cg_lean_arena_run(ex1, cfg, sample_lean_stock_warmup);
         d1 = lean_res.draws;
         st1 = lean_res.stats;
@@ -5172,6 +5269,22 @@ int main(int argc, char** argv) {
       if (sample_lean_arena)  // F-30: arm marker (arena mode only)
         std::printf("LEAN_ARENA mode=1 stock_warmup=%d\n",
                     (int)sample_lean_stock_warmup);
+      // fortk F-32: seam telemetry — which gradient path each lean-loop
+      // eval took (exec-side counter drops by exactly the direct count).
+      // A 0-direct count is EXPECTED when arming was refused (multi-region
+      // graph); it is only a warning when the seam was armed.
+      if (sample_lean_direct)
+        std::printf("LEAN_SEAM mode=direct armed=%d direct_evals=%lld "
+                    "exec_evals=%lld total=%lld%s\n",
+                    fortk_f22::g_lean_direct_fn ? 1 : 0,
+                    (long long)lean_res.n_direct_evals,
+                    (long long)lean_res.n_exec_evals,
+                    (long long)(lean_res.n_direct_evals +
+                                lean_res.n_exec_evals),
+                    (fortk_f22::g_lean_direct_fn &&
+                     lean_res.n_direct_evals == 0)
+                        ? " WARN: armed but 0 direct evals"
+                        : "");
       std::printf("LEAN_STATS sampler=lean seed=%u chain_id=%d draws=%zu "
                   "eps_frozen=%.6g accept_mean=%.4f depth_mean=%.3f "
                   "leapfrog_mean=%.3f divergent=%lld\n",
