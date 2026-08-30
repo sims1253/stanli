@@ -4298,7 +4298,8 @@ LeanResult run_lean_nuts_full(stanli::Executor& ex,
 // statistical class).
 std::vector<LeanResult> run_lean_chains(
     const std::vector<stanli::Executor*>& execs, const stanli::NutsConfig& cfg,
-    int n_threads, bool stock_warmup, std::vector<std::string>& errors) {
+    int n_threads, bool stock_warmup, std::vector<std::string>& errors,
+    bool arena = false) {
   const size_t n_chains = execs.size();
   std::vector<LeanResult> out(n_chains);
   errors.assign(n_chains, "");
@@ -4306,8 +4307,8 @@ std::vector<LeanResult> run_lean_chains(
     stanli::NutsConfig cc = cfg;
     cc.chain_id = cfg.chain_id + (int)c;
     try {
-      out[c] = stock_warmup ? run_lean_nuts(*execs[c], cc)
-                            : run_lean_nuts_full(*execs[c], cc);
+      out[c] = stock_warmup ? run_lean_nuts(*execs[c], cc, arena)
+                            : run_lean_nuts_full(*execs[c], cc, arena);
     } catch (const std::exception& e) {
       errors[c] = e.what();
     }
@@ -4410,7 +4411,8 @@ int main(int argc, char** argv) {
                  "[--name N] [--no-bench] [--no-verify] [--no-direct] "
                  "[--sample W S [--seed N] [--chain-id C] "
                  "[--sampler nuts|walnuts] [--init u|pf] [--pf-seed N]] "
-                 "[--census W S] [--fits N [--chains C] [--lean]] "
+                 "[--census W S] [--fits N [--chains C] [--lean "
+                 "[--lean-arena] [--lean-direct]]] "
                  "[--delta D] [--max-depth N] "
                  "[--lean [--lean-stock-warmup] [--lean-arena] "
                  "[--lean-direct]] "
@@ -5293,8 +5295,12 @@ int main(int argc, char** argv) {
       std::vector<std::vector<std::vector<double>>> dumped;
       if (fits_lean) {
         std::vector<std::string> ferrs;
+        // F-33: --lean-arena composes with --fits (arena=false default
+        // keeps the F-31 arm bit-comparable); the F-32 seam is a
+        // file-scope pointer, already armed above under --lean-direct.
         auto lres = fortk_f22::run_lean_chains(fexecs, fcfg, fnth,
-                                               sample_lean_stock_warmup, ferrs);
+                                               sample_lean_stock_warmup,
+                                               ferrs, sample_lean_arena);
         for (size_t c = 0; c < lres.size(); ++c) {
           if (!ferrs[c].empty())
             reject("fit " + std::to_string(i) + " chain failed: " + ferrs[c]);
@@ -5335,9 +5341,12 @@ int main(int argc, char** argv) {
           if (!f) reject("cannot write " + path);
         }
       }
-      std::printf("FIT i=%d seed=%u chains=%d draws=%zu wall_s=%.6f lean=%d\n",
+      std::printf("FIT i=%d seed=%u chains=%d draws=%zu wall_s=%.6f lean=%d "
+                  "arena=%d direct=%d\n",
                   i, fcfg.seed, fits_chains, fit_draws,
-                  fit_walls[(size_t)i], fits_lean ? 1 : 0);
+                  fit_walls[(size_t)i], fits_lean ? 1 : 0,
+                  sample_lean_arena ? 1 : 0,
+                  fortk_f22::g_lean_direct_fn ? 1 : 0);
     }
     std::sort(fit_walls.begin(), fit_walls.end());
     double total = 0;
@@ -5345,11 +5354,12 @@ int main(int argc, char** argv) {
     std::printf("FITS_SUMMARY n=%d chains=%d warmup=%d samples=%d "
                 "threads=%d total_sample_s=%.6f med_fit_s=%.6f "
                 "min_fit_s=%.6f max_fit_s=%.6f fits_per_hour=%.1f "
-                "lean=%d stanc_mode=%s sink=%.6g\n",
+                "lean=%d stanc_mode=%s sink=%.6g arena=%d direct=%d\n",
                 sample_fits, fits_chains, sample_w, sample_s, fnth, total,
                 fit_walls[fit_walls.size() / 2], fit_walls.front(),
                 fit_walls.back(), 3600.0 * sample_fits / total, fits_lean,
-                g_stanc_mode.c_str(), sink);
+                g_stanc_mode.c_str(), sink, sample_lean_arena ? 1 : 0,
+                fortk_f22::g_lean_direct_fn ? 1 : 0);
   } else if (sample_w > 0 && sample_s > 0) {
     // F-9: --init pf — the walnutpie lane's Pathfinder-init protocol
     // (harness/run_pathfinder.py), in-tool: ONE multi-path pathfinder
