@@ -355,6 +355,17 @@ struct RegionPlan {
   // bernoulli vector loop (F-5's hier_2pl_vec structure).
   std::map<int, ObsChain> obs_chains;  // bern_oi -> chain
   std::set<int> fused_away;            // the 5 producer op indices
+  // F-34: the chain intermediates' OUT slots (ga/gm0/gm1/sub/mul outs).
+  // Their adjoint cells are never materialized — the producers are
+  // fused_away and the fused bwd writes only the three SOURCE slots and
+  // the head's out — yet the iadj assignment (any internal slot with a
+  // consumer) gave each a full la range, so the bwd la array carried
+  // 5 x len dead cells zeroed by the la memset every eval (hier_2pl:
+  // 96,000 of 96,251 cells = the F-32 31.2% memset attribution).
+  // detect_obs_chain guarantees each intermediate exactly one consumer
+  // (inside the chain), so nothing else's bwd can need them: skipping
+  // them shrinks la/memset to the live set, exact by construction.
+  std::set<int> obs_dead_slots;
 };
 
 // Detect the pattern for the bernoulli op at bern_oi. Fails closed on any
@@ -2427,7 +2438,14 @@ void emit_bernoulli_logit_fused(Emitter& em, const stanli::Op& op, int oi,
   const std::string idM0 = "id" + std::to_string(c.gm0);
   const std::string idM1 = "id" + std::to_string(c.gm1);
   const int64_t n = op.n_idata;
-  const bool at = em.arg_needs_partial(op, 0);
+  // F-34: the adj temp is consumed by the fused BWD, which writes only
+  // the chain SOURCE slots — after the dead-slot compaction th itself
+  // has no cells, so `at` keys on th OR any source cell (plain-op shape
+  // unchanged: th cells imply the temp either way).
+  const bool at = em.arg_needs_partial(op, 0) ||
+                  (!em.aref_adj(srcA, "0").empty()) ||
+                  (!em.aref_adj(srcM0, "0").empty()) ||
+                  (!em.aref_adj(srcM1, "0").empty());
   const std::string P = "b" + std::to_string(oi);
   em.emit("{ /* op " + std::to_string(oi) + " BERNOULLI_LOGIT_LPMF n=" +
           std::to_string(n) + " OBS-FUSED (ops " + std::to_string(c.ga) +
@@ -2613,7 +2631,22 @@ void register_temps(const stanli::Graph& g, const stanli::Op& op, int oi,
         add("k" + std::to_string(oi) + "_p", op.idata[0]);
       break;
     case OP_BERNOULLI_LOGIT_LPMF:
-      if (em.arg_needs_partial(op, 0))
+      // F-34: for an obs-chain head the adj temp feeds the FUSED bwd,
+      // which reads it whenever any chain SOURCE has an adjoint cell —
+      // th's own cells are gone with the dead-slot compaction, so gate
+      // on th OR the sources (plain ops keep the old condition exactly).
+      if (em.arg_needs_partial(op, 0) ||
+          (p.obs_chains.count(oi) && [&] {
+             const ObsChain& c = p.obs_chains.at(oi);
+             for (int f : {c.ga, c.gm0, c.gm1}) {
+               const int s = g.ops[f].in[0];
+               const bool cell = em.is_internal(s)
+                                     ? p.iadj_off.count(s) != 0
+                                     : em.L.has_adj(s);
+               if (cell) return true;
+             }
+             return false;
+           }()))
         add("b" + std::to_string(oi) + "_p", op.n_idata);
       break;
     case OP_CONSTRAIN_LU:
@@ -3149,7 +3182,12 @@ int main(int argc, char** argv) {
   // reductions block-of-4 (n>=32); bwd la memset elimination via
   // first-write conversion (converted classes only; anything
   // uninstrumented keeps the memset and stays exact).
-  const std::string emitter_version = "fortk-t2r-v6";
+  // F-34 (v7, dead-cell compaction): obs-chain intermediates no longer
+  // get bwd la ranges (their cells were never materialized but were
+  // zeroed by the la memset — hier_2pl's 96,000-of-96,251 cells = the
+  // F-32 31.2% attribution); the fused head's adj temp now keys on the
+  // chain SOURCES' cells instead of th's.
+  const std::string emitter_version = "fortk-t2r-v7";
 
   double t0 = now_s();
   std::string tmir;
@@ -3256,7 +3294,11 @@ int main(int argc, char** argv) {
       ObsChain c;
       if (detect_obs_chain(g, p, oi, c)) {
         p.obs_chains[oi] = c;
-        for (int f : {c.ga, c.gm0, c.gm1, c.sub, c.mul}) p.fused_away.insert(f);
+        for (int f : {c.ga, c.gm0, c.gm1, c.sub, c.mul}) {
+          p.fused_away.insert(f);
+          // F-34: this fused producer's OUT slot's adjoint cells are dead.
+          p.obs_dead_slots.insert(g.ops[f].out);
+        }
       }
     }
     int64_t off = 0;
@@ -3305,6 +3347,10 @@ int main(int argc, char** argv) {
       Emitter probe{g, L, p, fill_slots, ""};
       int64_t aoff = 0;
       for (int s : p.internal) {
+        // F-34: obs-chain intermediates never get adjoint cells (see
+        // RegionPlan::obs_dead_slots) — dropping their ranges is what
+        // shrinks the bwd la array (and its memset) to the live set.
+        if (p.obs_dead_slots.count(s)) continue;
         int ncons = 0;
         for (int i = p.op_begin; i < p.op_end; ++i)
           for (int k = 0; k < g.ops[i].n_in; ++k)
